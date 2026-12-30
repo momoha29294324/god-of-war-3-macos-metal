@@ -1,0 +1,10 @@
+    uint32_t ctl = p[0];
+    uint32_t dst_sel = (ctl >> 20) & 3;
+    uint32_t src_sel = (ctl >> 29) & 3;
+    uint64_t src = (uint64_t)p[1] | ((uint64_t)p[2] << 32);
+    uint64_t dst = (uint64_t)p[3] | ((uint64_t)p[4] << 32);
+    uint32_t cmd = p[5];
+    uint32_t n = cmd & 0x1FFFFF;
+    bool sas = (cmd >> 26) & 1, das = (cmd >> 27) & 1;
+    bool dst_gds = dst_sel == 1;
+    bool src_gds = src_sel == 1;

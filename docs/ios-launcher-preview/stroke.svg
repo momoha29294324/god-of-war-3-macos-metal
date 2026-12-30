@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 100" preserveAspectRatio="none">
+  <defs>
+    <filter id="brush" x="-10%" y="-20%" width="120%" height="140%">
+      <feTurbulence type="fractalNoise" baseFrequency=".017 .29" numOctaves="4" result="paper"/>
+      <feDisplacementMap in="SourceGraphic" in2="paper" scale="46" xChannelSelector="R" yChannelSelector="B"/>
+    </filter>
+    <linearGradient id="ink">
+      <stop stop-color="#8b0603" stop-opacity="0"/>
+      <stop offset=".26" stop-color="#921309"/>
+      <stop offset=".51" stop-color="#8b0c04"/>
+      <stop offset=".75" stop-color="#921309"/>
+      <stop offset="1" stop-color="#750500" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g filter="url(#brush)" fill="url(#ink)">
+    <path d="M23 25L246 15L540 16L482 25L588 30L557 48L601 53L527 66L552 74L312 83L76 80L113 70L2 62L65 54L11 44L80 37Z"/>
+    <path opacity=".6" d="M0 36L235 8L581 13L113 32ZM65 90L274 72L583 72L380 87Z"/>
+  </g>
+  <path fill="#ffbd68" opacity=".72" d="M75 17L300 14L525 17L300 16ZM75 83L300 84L525 82L300 86Z"/>
+</svg>

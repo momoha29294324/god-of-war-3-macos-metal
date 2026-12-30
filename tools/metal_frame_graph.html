@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GOW III · 首战渲染依赖图</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101619;color:#e8eff0;font:14px/1.6 -apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:1390px;margin:auto;padding:28px 4vw 80px}
+h1{margin:4px 0 6px;font-size:30px;letter-spacing:-.5px}
+h2{font-size:17px;margin:0 0 12px}
+h3{font-size:13px;color:#92abb4;margin:18px 0 6px}
+header{display:flex;align-items:end;flex-wrap:wrap;justify-content:space-between;gap:10px}
+small,.muted{font-size:12px;color:#9bb0b8}
+code,.num,button{font:12px/1.6 ui-monospace,monospace}
+.tag{font:bold 12px/1.6 ui-monospace,monospace;letter-spacing:2px;color:#67d5c5}
+.stats{display:flex;flex-wrap:wrap;gap:26px;margin:20px 0;border-block:1px solid #33434a;padding:15px 0}
+.stats b{font-size:23px;font-weight:500;margin-right:5px}
+.layout{display:grid;grid-template-columns:minmax(550px,1fr) minmax(310px,33%);gap:24px}
+aside{position:sticky;top:10px;align-self:start;max-height:calc(100vh - 20px);overflow:auto;background:#192328;padding:18px 20px;border-radius:10px}
+button{cursor:pointer;background:none;color:inherit;border:0;text-align:left;padding:0}
+button:hover,button:focus-visible{background:#2c414a}
+#list{position:relative}
+.row,.cols{display:grid;grid-template-columns:40px minmax(110px,1.6fr) 88px 42px 76px;align-items:center;width:72%;padding:0 6px;gap:5px}
+.row{height:39px;border-bottom:1px solid #263239;position:relative}
+.cols{height:34px;font-size:12px;color:#9bb0b8}
+.row span:nth-child(n+3),.cols span:nth-child(n+3){text-align:right}
+.row span:nth-child(2){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row[data-active="true"]{background:#234841;box-shadow:inset 3px 0 #7de4d2}
+.row[data-neighbor="true"]{background:#1e3038}
+.row i{position:absolute;bottom:1px;left:0;height:2px;background:#eab56f}
+svg{position:absolute;left:72%;width:28%;top:0;overflow:visible;pointer-events:none}
+.edge{display:block;width:100%;padding:4px 2px;color:#8fe6db}
+.rank{display:flex;justify-content:space-between;width:100%;padding:5px 0}
+.rank b,.hot{color:#f1bc76}
+.help{margin:0 0 14px}
+#runs table{width:100%;text-align:right;font-variant-numeric:tabular-nums}
+#runs th{color:#9bb0b8;font-size:12px;font-weight:400}
+#runs tr.selected{color:#8fe6db}
+#clear{color:#90e0d5;padding:5px 9px;border:1px solid #40645f;border-radius:5px}
+#detail{margin:15px 0;border-block:1px solid #34454d;padding:14px 0}
+#detail code{display:block;overflow-wrap:anywhere}
+details{margin:8px 0}summary{cursor:pointer}
+@media(max-width:940px){.layout{display:flex;flex-direction:column}aside{order:-1;position:static;max-height:50vh}.chart{overflow:auto}.canvas{min-width:600px}}
+</style>
+<main>
+<header><div><div class="tag">GOW III　 /　 METAL 4</div><h1>首战渲染依赖图</h1><div id="subtitle" class="muted"></div></div>
+<button id="clear">显示全部依赖</button></header>
+<div class="stats" id="stats"></div>
+<div class="layout"><section class="chart">
+<div class="canvas">
+<p class="muted help">按编码顺序从上往下读。<span style="color:#70d5c8">实线为着色器读取、复制或输出</span>，虚线为附件加载。<span class="hot">橙条为 GPU 计时</span>。点击任一行追踪来源和去向。</p>
+<div class="cols"><span>编号</span><span>阶段推断</span><span>目标尺寸</span><span>绘制</span><span>GPU µs</span></div>
+<div id="list"></div>
+</div></section>
+<aside><h2>阶段耗时 <small>µs</small></h2><small id="compare"></small><div id="ranking"></div>
+<div id="runs"></div>
+<div id="detail"></div>
+<p class="muted" id="notes"></p></aside></div>
+</main>
+<script>
+const data=__GRAPH_DATA__;
+const $=id=>document.getElementById(id);
+const nodes=data.nodes, edges=data.edges, end=nodes.length;
+const fmt=t=>t===null?'—':t.toFixed(1);
+const peak=Math.max(...nodes.map(n=>n.us));
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const target=n=>n.images.find(i=>['write','color','depth','stencil'].includes(i.role));
+const human=i=>i===end?'VideoOut':'E'+String(i).padStart(2,'0');
+$('subtitle').textContent=data.device+'　·　GNM '+data.ingress+'　·　VideoOut '+data.flip+'　·　首战锚点 +'+(data.flip-data.anchor);
+$('stats').innerHTML=[[end,'编码器'],[data.draws,'绘制'],[edges.length,'帧内依赖'],[data.resources,'纹理根对象'],[(data.encoder_us/1000).toFixed(3),'ms 已计时合计'],[data.span_ms.toFixed(2),'ms GPU 时间跨度']].map(([v,k])=>'<div><b>'+v+'</b><small>'+k+'</small></div>').join('');
+$('notes').textContent='按纹理根对象和颜色、深度、模板平面追踪。绑定只说明可能读取，Store 只说明可能写回。未覆盖通用缓冲区、物理别名和跨帧访问。阶段名按程序和附件推断。计时为 Metal 宽松时间戳，缺失 '+nodes.filter(n=>n.us===null).length+' 项，显示为 —。区间可能重叠，合计不能换算成帧率。'+(data.within_tolerance?'':'本次输入超出标准回放容差，仅分析帧内结构。');
+const rows=[...nodes,{id:end,stage:'VideoOut · 槽 '+data.outputs[0].slot,images:[],count:null,us:null}];
+$('list').innerHTML=rows.map(n=>{
+ const t=target(n);
+ return '<button class="row" data-id="'+n.id+'"><span>'+human(n.id)+'</span><span>'+esc(n.stage)+'</span><span>'+(t?t.width+'×'+t.height:'')+'</span><span>'+(n.count??'')+'</span><span>'+fmt(n.us)+'</span><i style="width:'+(peak?100*n.us/peak:0)+'%"></i></button>'
+}).join('')+'<svg id="paths" height="'+rows.length*39+'"></svg>';
+const medians=data.comparison?.median_us;
+const runRows=data.comparison?.frames;
+if(runRows?.some(r=>r.quad_draws||r.prefix_draws)){
+ $('runs').innerHTML='<details open><summary>末段绘制与切段</summary><table><thead><tr><th>作业</th><th>九属性复用</th><th>交错输入</th><th>推迟切段</th></tr></thead><tbody>'+
+   runRows.map(r=>'<tr class="'+(r.job===data.job?'selected':'')+'"><td>'+r.job+'</td><td>'+r.prefix_draws+'</td><td>'+r.quad_draws+'</td><td>'+r.deferred_cuts+'</td></tr>').join('')+'</tbody></table></details>';
+}
+if(runRows?.some(r=>r.mesh_draws)){
+ $('runs').innerHTML+='<details open><summary>索引网格的顶点输入</summary><table><thead><tr><th>作业</th><th>绘制数</th><th>共用字段数</th></tr></thead><tbody>'+
+   runRows.map(r=>'<tr class="'+(r.job===data.job?'selected':'')+'"><td>'+r.job+'</td><td>'+r.mesh_draws+'</td><td>'+r.mesh_fields+'</td></tr>').join('')+'</tbody></table></details>';
+}
+if(runRows?.some(r=>r.projections||r.shadow_holds)){
+ $('runs').innerHTML+='<details open><summary>2048² 阴影图</summary><table><thead><tr><th>作业</th><th>投影</th><th>中途切段</th><th>推迟切段</th></tr></thead><tbody>'+
+   runRows.map(r=>'<tr class="'+(r.job===data.job?'selected':'')+'"><td>'+r.job+'</td><td>'+r.projections+'</td><td>'+r.shadow_cuts+'</td><td>'+r.shadow_holds+'</td></tr>').join('')+'</tbody></table></details>';
+}
+$('compare').textContent=medians?'选中帧 / 连续 6 帧中位数':'选中帧';
+$('ranking').innerHTML=data.groups.slice(0,7).map(g=>'<button class="rank" data-id="'+g.ids.reduce((a,b)=>nodes[a].us>=nodes[b].us?a:b)+'"><span>'+esc(g.stage)+' · '+g.ids.length+' 通道</span><b>'+fmt(g.us)+(medians?' / '+(medians[g.stage]?.toFixed(1)??'—'):'')+'</b></button>').join('');
+function paint(selected){
+ const w=$('paths').getBoundingClientRect().width;
+ const seen=new Set(), near=new Set();
+ let paths='';
+ for(const [a,b,,plane,mode] of edges){
+  const key=[a,b,mode==='load'].join('/');
+  if(seen.has(key))continue;
+  seen.add(key);
+  const focus=selected===a||selected===b;
+  if(focus){near.add(a);near.add(b)}
+  const x=6+(w-12)*Math.sqrt((b-a)/end), y=a*39+19, z=b*39+19;
+  const color=mode==='load'?'#a1b5c7':'#63ddc9';
+  paths+='<g opacity="'+(selected===null ? .7 : focus ? 1 : .07)+'"><path fill="none" stroke="'+color+'" stroke-width="'+(focus?2:1.3)+'" '+(mode==='load'?'stroke-dasharray="4 3"':'')+' d="M0 '+y+' H'+x+' q7 0 7 7 V'+(z-7)+' q0 7 -7 7 H0"/><path fill="'+color+'" d="M0 '+z+' l6 -3 v6Z"/></g>';
+ }
+ $('paths').innerHTML=paths;
+ document.querySelectorAll('.row').forEach((r,i)=>{r.dataset.active=i===selected;r.dataset.neighbor=i!==selected&&near.has(i)});
+}
+let active=null;
+function select(i,scroll){
+ active=i;paint(i);
+ if(i===null){$('detail').textContent='选择阶段可跳到该组耗时最高的编码器。';return}
+ const n=rows[i], related=edges.filter(([a,b])=>a===i||b===i);
+ const links=related.map(([a,b,r,p,m])=>'<button class="edge" data-id="'+(a===i?b:a)+'">'+human(a)+' → '+human(b)+'　'+esc(r+' '+p+' · '+m)+'</button>').join('');
+ const actions=['丢弃','加载','清除'],stores=['丢弃','存储','解析','存储并解析'];
+ const images=n.images.map(t=>'<code>'+esc([t.resource,t.role,t.width+'×'+t.height,'PF'+t.format,t.samples+'×',t.load===undefined?'':actions[t.load]+' / '+stores[t.store]].join(' '))+'</code>').join('');
+ const shaders=Object.entries(n.shaders||{}).sort((a,b)=>b[1]-a[1]).map(([s,c])=>'<code>'+esc(s)+' × '+c+'</code>').join('');
+ const layouts=new Map();
+ for(const {mesh} of n.draws||[])if(mesh){
+   const fields=Array.from({length:mesh.attributes},(_,k)=>k).filter(k=>mesh.shared_mask&(1<<k));
+   const label=mesh.stride+' 字节 · 属性 '+fields.join('、')+' 共用位置缓冲区';
+   layouts.set(label,(layouts.get(label)||0)+1);
+ }
+ const chain=data.shadow_chains.find(c=>c.projection===i||c.depth.includes(i));
+ const shadow=chain?'<h3>阴影图 '+esc(chain.resource)+' · 清除到投影</h3>'+[...chain.depth,chain.projection].map(id=>
+   '<button data-id="'+id+'">'+human(id)+(id===chain.projection?' 投影':' · '+nodes[id].count+' 笔')+'</button>').join(' → '):'';
+ const ext=data.inputs.filter(x=>x[0]===i);
+ const group=data.groups.find(g=>g.stage===n.stage);
+ const siblings=group?.ids.map(id=>'<button style="padding:3px 8px" data-id="'+id+'">'+human(id)+'</button>').join('')||'';
+ $('detail').innerHTML='<h2>'+human(i)+'　'+esc(n.stage)+'</h2>'+(i===end?'': '<div class="muted">分段 '+n.segment+' · '+esc(data.commits[n.segment])+'　结束原因 '+esc(n.break||'—')+'<br>开始 '+fmt(n.start)+' µs　时长 '+fmt(n.us)+' µs</div>')+(group?.ids.length>1?'<h3>同阶段通道</h3>'+siblings:'')+'<h3>帧内依赖</h3>'+(links||'未观察到')+'<h3>附件和显式纹理</h3>'+images+
+ shadow+(n.shadow_hold?'<code>第 '+n.shadow_hold+' 笔后推迟切段，继续绘制阴影深度</code>':'')+
+ (n.mesh_draws?'<h3>网格顶点输入 · '+n.mesh_draws+' 笔</h3>'+Array.from(layouts,([layout,count])=>'<code>'+layout+' × '+count+'</code>').join(''):'')+
+ (n.quads?'<h3>交错顶点</h3><code>'+n.quads+' 笔 · 每笔 6 个顶点，7 个属性共用 1 个缓冲</code>':'')+
+ (n.quad_hold?'<code>第 '+n.quad_hold+' 笔后推迟切段，继续绘制四边形</code>':'')+
+ (n.overlay_prefix?.length?'<h3>九属性绘制</h3>'+n.overlay_prefix.map(([a,b])=>
+   '<code>第 '+(a===b?a:a+'–'+b)+' 笔　保留 RT1，禁止写入</code>').join(''):'')+
+ (n.overlay?'<h3>颜色写入范围</h3>'+[[0,2],...n.overlay].map(([start,count],j)=>{
+    const last=n.overlay[j]?.[0]??n.count;
+    const range=last===start+1?last:(start+1)+'–'+last;
+    return '<code>第 '+range+' 笔　'+(count===2?'RT0 + RT1':'仅 RT0')+'</code>';
+ }).join(''):'')+
+ (shaders?'<details><summary>片元程序 · '+n.count+' 笔绘制</summary>'+shaders+'</details>':(n.programs||[]).map(p=>'<code>'+esc(p.op+' '+p.shader)+'</code>').join(''))+
+ (ext.length?'<details><summary>帧内来源未确认 · '+ext.length+'</summary>'+ext.map(x=>'<code>'+esc(x.slice(1).join(' '))+'</code>').join('')+'</details>':'');
+ $('detail').parentElement.scrollTop=0;
+ if(scroll)document.querySelector('.row[data-id="'+i+'"]').scrollIntoView({block:'center'});
+}
+document.addEventListener('click',e=>{
+ const btn=e.target.closest('button');
+ if(!btn)return;
+ select(btn.id==='clear'?null:Number(btn.dataset.id),!btn.classList.contains('row'));
+});
+window.addEventListener('resize',()=>paint(active));
+select(null,false);
+</script>
+</html>

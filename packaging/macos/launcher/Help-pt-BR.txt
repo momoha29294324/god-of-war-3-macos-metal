@@ -1,0 +1,141 @@
+GOD OF WAR III — COMMUNITY ARM64 EDITION 0.4.22
+
+ENGLISH
+1. Open God of War III.app. Portable builds use GOW3-Data beside the app.
+2. Select your extracted game dump containing eboot.bin, sce_module and sce_sys.
+   PKG/ISO extraction and decryption are not performed by this app.
+3. Choose resolution, MetalFX and frame cap, then click Play. Wait for the first
+   preparation to finish. It compiles native ARM64 code on your Mac and starts
+   the game automatically. No Terminal, Xcode, Homebrew, Python installation,
+   Rosetta or network connection is needed for preparation.
+4. The folder, language and settings are remembered. The prepared result is
+   reused. A new render resolution/frame-rate profile may need another short
+   preparation; unchanged compiled objects are reused.
+Cancel stops preparation safely. Click Play to retry; completed work is retained.
+
+Requirements: Apple Silicon and macOS 26 or later. Tested on M3 Max.
+Tested executable: God of War III Remastered CUSA01623 v1.02. Compatibility is
+checked using executable and module SHA-256 hashes, not just the SFO version.
+CUSA01740 requires its exact executable and the same two modules.
+For CUSA01623 only, if just eboot.bin differs,
+Cancel / Continue anyway lets you explicitly approve that executable. Approval
+survives app updates; a new preparation recipe may still require recompilation.
+The tested dump's SFO reports APP_VER 01.00, despite its tested v1.02 executable.
+Allow at least 3 GB of free Mac disk space for initial preparation. Game data stays
+in the selected folder; no game dump, saves or generated game code is included.
+
+This build is ad-hoc signed, not signed with Developer ID or notarized by Apple.
+macOS may require approval in System Settings > Privacy & Security > Open Anyway.
+Only approve a download whose origin you trust. Do not disable Gatekeeper.
+https://support.apple.com/en-us/102445
+
+PORTUGUÊS BRASILEIRO
+1. Abra God of War III.app. A versão portátil usa GOW3-Data ao lado do app.
+2. Escolha seu dump extraído com eboot.bin, sce_module e sce_sys.
+   O aplicativo não extrai nem descriptografa PKG/ISO.
+3. Escolha as opções e clique em Jogar. Aguarde a preparação inicial: o código
+   ARM64 é compilado neste Mac e o jogo inicia automaticamente ao terminar.
+   Não precisa de Terminal, Xcode, Homebrew, Python instalado, Rosetta ou internet.
+4. A pasta, o idioma e as configurações ficam lembrados. O resultado é reutilizado.
+   Trocar a resolução interna ou o limite pode preparar outro perfil, reutilizando
+   os objetos que não mudaram. Cancelar interrompe com segurança; Jogar retoma.
+
+Requisitos: Apple Silicon, macOS 26 ou superior e pelo menos 3 GB livres para a
+preparação. Testado no M3 Max, com CUSA01623 v1.02. O executável e os módulos são
+conferidos por SHA-256; o número do SFO sozinho não garante compatibilidade.
+CUSA01740 exige o executável exato e os mesmos dois módulos.
+Somente em CUSA01623, se apenas eboot.bin for diferente,
+Cancelar / Continuar mesmo assim permite autorizar esse executável. A autorização
+sobrevive às atualizações; uma receita nova ainda pode exigir recompilação.
+O pacote não inclui dump, saves nem código gerado do jogo. Os dados ficam externos.
+Esta versão tem assinatura local, sem Developer ID/notarização. O macOS pode pedir
+aprovação em Ajustes do Sistema > Privacidade e Segurança > Abrir Mesmo Assim.
+
+ESPAÑOL
+1. Abre God of War III.app. La versión portátil usa GOW3-Data junto a la app.
+2. Selecciona tu dump extraído con eboot.bin, sce_module y sce_sys.
+   La aplicación no extrae ni descifra PKG/ISO.
+3. Elige las opciones y pulsa Jugar. Espera la primera preparación: se compila
+   código ARM64 en tu Mac y el juego se inicia automáticamente al finalizar.
+   No necesita Terminal, Xcode, Homebrew, Python instalado, Rosetta ni internet.
+4. Se recuerdan carpeta, idioma y ajustes. Se reutiliza el resultado; cambiar
+   resolución interna/límite puede preparar otro perfil. Cancelar detiene el
+   proceso de forma segura; Jugar reintenta conservando el trabajo completado.
+
+Requisitos: Apple Silicon, macOS 26 o posterior, al menos 3 GB libres para preparar.
+Probado en M3 Max con CUSA01623 v1.02. Se verifican hashes SHA-256 del ejecutable y
+los módulos. CUSA01740 requiere su ejecutable exacto y los mismos dos módulos.
+Solo en CUSA01623, si cambia eboot.bin, Cancelar / Continuar de todos modos permite
+autorizarlo. La autorización se conserva al actualizar; podría recompilarse el juego.
+No se incluyen dump, partidas ni código generado del juego. Esta versión
+no tiene Developer ID/notarización; macOS puede pedir aprobación para abrirla.
+
+KEYBOARD / TECLADO
+Follow the prompt on the brightness screen and in the menu. CUSA01740 uses
+Circle (Left Shift) to confirm. Cross is Space. Enter is Options.
+Na tela de brilho e no menu de CUSA01740, confirme com Círculo (Shift esquerdo).
+Espaço corresponde a X e Enter a Options.
+En la pantalla de brillo y en el menú de CUSA01740, confirma con Círculo
+(Mayús izquierda). Espacio corresponde a X y Enter a Options.
+
+SETTINGS / CONFIGURAÇÕES / AJUSTES
+720p, 1080p, 1440p, 4K; native or spatial MetalFX Quality/Balanced/Performance.
+60 FPS is recommended. Unlimited uses the upstream 240 FPS timing profile while
+retaining V-Sync; it is not a campaign-wide simulation-speed guarantee.
+Retina, V-Sync and fullscreen/Game Mode metadata remain enabled. The OS controls
+actual Game Mode and remembers a manual opt-out. Frame generation is disabled.
+With the 60 FPS cap the app temporarily selects 60 Hz, then restores the previous
+display mode on exit. Unlimited leaves the refresh mode unchanged.
+O cap de 60 FPS usa 60 Hz temporariamente; Ilimitado preserva a escolha da tela.
+El límite de 60 FPS usa 60 Hz temporalmente; Ilimitado conserva el modo de pantalla.
+The launcher HUD switch hides both performance overlays when off. Key 0 toggles
+shortcut hints, 1 performance, 2 MetalFX, 3 resolution and 4 the 60 FPS / 60 Hz cap.
+Frame generation is excluded from this build.
+
+DATA / DADOS / DATOS
+~/Library/Application Support/God of War III ARM64
+Preferences, locally prepared code, saves, caches and logs live here, outside the
+app. An update preserves them. Logs are available from the launcher's Open logs
+button; preparation-stage logs are under Prepared/<recipe>/<dump>/Base or Profiles.
+Exit through the game menu to save progress before using Stop game.
+Source and issues: https://github.com/xPXavierx/gow3-macos-arm64
+
+
+COMMUNITY SHADERS — DOWNLOAD AND PREPARE
+Click Play for the automatic daily update check. No GitHub account is needed to
+download the official signed catalogue. Community shaders > Update official
+catalogue checks now; it only downloads/verifies. Compatible combinations are
+prepared from your own dump next time you start the game and cached on your Mac.
+The shared catalogue contains descriptions, not another player's compiled GPU cache.
+
+CONTRIBUTE ON GITHUB
+Play normally, exit the game and open Community shaders > Contribute on GitHub.
+Confirm Continue on GitHub. Finder selects GOW3-<digest>.txt; your browser opens the
+official form. Sign in, drag that selected file into the attachment field and
+click Create. Opening the browser alone does not submit it. No dump, saves or logs.
+Submissions are validated, reviewed and tested before signed publication.
+
+SHADERS COMUNITARIOS / SHADERS COMUNITÁRIOS
+PT-BR: Jogar verifica atualizações diariamente, sem conta GitHub para baixar.
+Shaders comunitários > Atualizar catálogo oficial só baixa/verifica; a preparação
+acontece ao iniciar o jogo e o cache é reutilizado. Para contribuir: jogue, saia e
+use Contribuir pelo GitHub > Continuar no GitHub. Arraste o .txt selecionado no
+Finder para o formulário, entre na sua conta e confirme Create. Nada é enviado
+automaticamente. Não anexe dump, saves ou logs. Contribuições passam por revisão.
+
+ES: Jugar busca actualizaciones a diario, sin cuenta de GitHub para descargar.
+Shaders comunitarios > Actualizar catálogo oficial solo descarga/verifica; se
+prepara al iniciar el juego y se reutiliza la caché. Para contribuir: juega, sal y
+usa Contribuir en GitHub > Continuar en GitHub. Arrastra el .txt seleccionado en
+Finder al formulario, inicia sesión y confirma Create. Nada se envía automáticamente.
+No adjuntes dump, partidas ni registros. Se revisan las contribuciones antes de publicarse.
+
+GUIDES / GUIAS / GUÍAS
+https://github.com/xPXavierx/gow3-macos-arm64/blob/macos-arm64/docs/community-shaders.md
+https://github.com/xPXavierx/gow3-macos-arm64/blob/macos-arm64/docs/community-shaders.pt-BR.md
+https://github.com/xPXavierx/gow3-macos-arm64/blob/macos-arm64/docs/community-shaders.es.md
+
+The catalogue is partial; new combinations can still pause for compilation.
+It is not a complete-campaign or zero-stutter guarantee. Clearing shader cache is
+for troubleshooting/comparisons, not normal catalogue updates. Saves, settings,
+ARM64 preparation and downloaded official catalogue data are preserved.

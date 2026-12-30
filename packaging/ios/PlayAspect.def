@@ -1,0 +1,17 @@
+// CUSA01740 instruction PC (zero for data), operand offset, bytes, value.
+// The loader and offline AOT generator consume the same site list.
+G3_ASPECT(0x1f0b27, 0x1f0b2b, 4, width)
+G3_ASPECT(0x1f0b2f, 0x1f0b33, 4, height)
+G3_ASPECT(0x1f0b37, 0x1f0b3c, 2, width)
+G3_ASPECT(0x1f0b3e, 0x1f0b43, 2, height)
+G3_ASPECT(0x1f0b45, 0x1f0b47, 8, aspectPair)
+G3_ASPECT(0x1643e0, 0x1643e3, 4, height)
+G3_ASPECT(0x1643ee, 0x1643f0, 4, width)
+G3_ASPECT(0x1ff758, 0x1ff759, 4, width)
+G3_ASPECT(0x1ff75d, 0x1ff75f, 4, height)
+G3_ASPECT(0x16bb70, 0x16bb72, 4, height)
+G3_ASPECT(0x20952c, 0x20952d, 4, height)
+G3_ASPECT(0, 0x3c46b4, 4, width)
+G3_ASPECT(0, 0x3c46b8, 4, height)
+G3_ASPECT(0, 0x3f2a3c, 4, halfWidth)
+G3_ASPECT(0, 0x3f2a40, 4, halfHeight)

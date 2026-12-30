@@ -1,0 +1,5 @@
+# git apply needs the patches byte-exact with the LF sources they change, on any core.autocrlf.
+*.patch text eol=lf
+# Play signs the LF-encoded descriptor manifests byte for byte.
+packaging/ios/pso_manifest.tsv text eol=lf
+packaging/ios/pso_seeds/**/*.tsv text eol=lf

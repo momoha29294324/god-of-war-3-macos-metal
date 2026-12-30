@@ -1,0 +1,1773 @@
+/* PS4 virtual memory: direct (physical) pool, flexible memory, reservations,
+ * protection changes and queries. One sparse memfd backs the whole direct
+ * pool, so any mapping of any physical range aliases the same storage.
+ * Windows: a pagefile-backed section plays the memfd's part, and the PS4 user range is
+ * reserved as one placeholder that views of the section replace (VirtualAlloc2/MapViewOfFile3,
+ * as shadPS4 does); see the "host mappings" section below.
+ * Guest addresses are placed below 1 TiB (PS4 user range): GPU descriptors
+ * encode 40-bit addresses, so host-default 0x7f... addresses would not fit. */
+#define _GNU_SOURCE
+#include "runtime.h"
+#include "runtime_store.h"
+#if G3_PLAY_ASPECT
+#include "packaging/ios/TextureTrace.h"
+#endif
+#ifdef GOW3_IOS
+#include "packaging/ios/Bootstrap.h"
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include "../packaging/ios/MetalStageReads.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#include <mach/mach.h>
+#ifndef GOW3_IOS
+#include <mach/mach_vm.h>
+#endif
+#include <sys/stat.h>
+#endif
+#include <unistd.h>
+#endif
+/* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB. GOW3_DMEM_MB raises it (the resolution
+ * patches above 1080p need about 4 GiB more; run.sh sets it). */
+static uint64_t pool_size_bytes(void) {
+#ifdef GOW3_IOS
+    /* Sparse backing, not a resident allocation. The 720p texture patch
+     * requires retail direct memory plus 2048 MiB (see mobile_profile.py). */
+    return UINT64_C(7104) * 1024 * 1024;
+#else
+    static uint64_t size;
+    if (!size) {
+        const char *env = getenv("GOW3_DMEM_MB");
+        uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
+        if (mb < 5056 || mb > 16384) mb = 5056;
+        size = mb * 1024 * 1024;
+    }
+    return size;
+#endif
+}
+#define POOL_SIZE pool_size_bytes()
+#define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
+#define PAGE UINT64_C(16384)
+/* Native Darwin mappings avoid Apple's shared region and driver allocations.
+ * Layout follows bloodborne-native/bloodborne-runtime platform.h (GPL-2.0+). */
+#ifdef GOW3_ARM64
+#define USER_MIN UINT64_C(0x8000000000)
+#define USER_MAX UINT64_C(0xf400000000)
+#else
+#define USER_MIN UINT64_C(0x1000000000)
+#define USER_MAX UINT64_C(0xfc00000000)
+#endif
+#define LIMIT 4096
+#define INVALID ((int32_t)UINT32_C(0x80020016))
+#define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))
+#define ACCESS ((int32_t)UINT32_C(0x8002000d))
+#define NO_SPACE ((int32_t)UINT32_C(0x80020023))
+#define MAP_FIXED_FLAG 0x10
+#define MAP_NO_OVERWRITE 0x80
+enum { KIND_RESERVED=1, KIND_DIRECT, KIND_FLEXIBLE };
+typedef struct { uint64_t start, size; int type, used; } Block;
+typedef struct { uintptr_t start, end; int kind, prot, type; uint64_t phys; } Vma;
+typedef struct {
+    uintptr_t start, end; uint64_t offset; int32_t protection, memory_type;
+    uint32_t flags; char name[32];
+} VirtualQueryInfo; /* flags: flexible, direct, stack, pooled, committed */
+typedef struct { void *start; uint64_t offset, length; int8_t prot, type; int16_t reserved; int32_t operation; } BatchEntry;
+_Static_assert(sizeof(VirtualQueryInfo)==72,"PS4 virtual query info layout");
+_Static_assert(sizeof(BatchEntry)==32,"PS4 batch map entry layout");
+
+/* Region table lock. Lookups (GPU per-draw queries, VirtualQuery, GPU page
+ * protection) share it; map/unmap/protect take it exclusively. Both nest: code
+ * under the lock may write guest memory, and a GPU-tracked page then faults into
+ * runtime_memory_gpu_protect on the same thread. Readers nest because glibc's
+ * default rwlock prefers readers; a thread holding it exclusively skips relocking. */
+static pthread_rwlock_t lock=PTHREAD_RWLOCK_INITIALIZER;
+static __thread unsigned exclusive_depth;
+/* Odd while a writer holds the lock; readers' region caches are valid for one even value. */
+static uint64_t table_generation;
+static void write_lock(void) {
+    if (!exclusive_depth++) { pthread_rwlock_wrlock(&lock); __atomic_add_fetch(&table_generation,1,__ATOMIC_ACQ_REL); }
+}
+static void write_unlock(void) {
+    if (!--exclusive_depth) { __atomic_add_fetch(&table_generation,1,__ATOMIC_RELEASE); pthread_rwlock_unlock(&lock); }
+}
+static void read_lock(void) { if (!exclusive_depth) pthread_rwlock_rdlock(&lock); }
+static void read_unlock(void) { if (!exclusive_depth) pthread_rwlock_unlock(&lock); }
+static Block blocks[LIMIT];
+static Vma *vmas; static size_t vma_count, vma_capacity;
+#ifndef _WIN32
+static int pool_fd=-1;
+#endif
+static unsigned char *backing_base; /* second view of the pool: host writes bypass guest/GPU page protection */
+#define FLEX_SPAN (UINT64_C(1024) * 1024 * 1024)
+static uint64_t flex_bitmap[FLEX_SPAN/PAGE/64];
+/* GPU hooks (gow3gpu): notified outside the lock, in order, after each operation. */
+typedef void (*GpuRange)(uintptr_t address, uint64_t size);
+static GpuRange hook_map, hook_unmap, hook_invalidate;
+enum { HOOK_MAP, HOOK_UNMAP, HOOK_INVALIDATE };
+typedef struct { int kind; uintptr_t address; uint64_t size; } PendingHook;
+/* Grows as needed: one unmap or protect over a range mapped in hundreds of pieces queues a
+ * notification per piece (64 fixed slots overflowed). Owned by the region-table write lock;
+ * flushing copies one value before releasing it, never retaining array pointers. */
+static PendingHook *pending; static size_t pending_count, pending_capacity;
+static size_t allocations, maps, flexible_maps, protects, queries, fixed_replaced;
+static uint64_t live_bytes, flexible_bytes;
+
+static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !(a & (a-1)); }
+static uint64_t align_up(uint64_t n, uint64_t a) { return (n+a-1) & ~(a-1); }
+static int host_prot(int prot) {
+#ifdef GOW3_IOS
+    if (prot&4) prot=(prot&~4)|1; /* Guest instructions are data in the static runtime. */
+#endif
+    /* GPU read/write bits (0x10/0x20) need host access for the future GPU backend. */
+    return ((prot & 0x11) ? PROT_READ : 0) | ((prot & 0x22) ? PROT_WRITE|PROT_READ : 0) | ((prot & 4) ? PROT_EXEC|PROT_READ : 0);
+}
+#ifdef _WIN32
+/* ---- host mappings (Windows) ----
+ * [USER_MIN,USER_MAX) is covered by regions, each one placeholder or one view of the
+ * section. Mapping a range carves it out as a single placeholder first: views overlapping
+ * it are unmapped, placeholders coalesced and split, and the parts of views outside the
+ * range mapped again with the page protections they had (GPU page tracking included). */
+typedef struct { uintptr_t start, end; uint64_t phys; int mapped; } HostRegion;
+typedef struct { uintptr_t start, end; DWORD protect; } ProtRun;
+static HostRegion *regions; static size_t region_count, region_capacity;
+static HANDLE section;
+static DWORD win_prot(int prot) {
+    if (prot & PROT_EXEC) return (prot & PROT_WRITE) ? PAGE_EXECUTE_READWRITE : (prot & PROT_READ) ? PAGE_EXECUTE_READ : PAGE_EXECUTE;
+    if (prot & PROT_WRITE) return PAGE_READWRITE;
+    return (prot & PROT_READ) ? PAGE_READONLY : PAGE_NOACCESS;
+}
+static void win_fail(const char *what, uintptr_t address, uint64_t size) {
+    fprintf(stderr,"STOP: %s failed at %p (+0x%" PRIx64 "), error %lu\n",what,(void *)address,size,GetLastError());
+    exit(21);
+}
+static size_t region_index(uintptr_t a) { /* first region with end > a */
+    size_t lo=0, hi=region_count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (regions[mid].end<=a) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static void region_insert(size_t at, HostRegion r) {
+    if (region_count==region_capacity) {
+        size_t capacity=region_capacity ? region_capacity*2 : 256;
+        HostRegion *next=realloc(regions,capacity*sizeof(*regions));
+        if (!next) { fputs("Out of memory (host regions)\n",stderr); exit(1); }
+        regions=next; region_capacity=capacity;
+    }
+    memmove(regions+at+1,regions+at,(region_count-at)*sizeof(*regions));
+    regions[at]=r; ++region_count;
+}
+static void region_erase(size_t at, size_t n) {
+    memmove(regions+at,regions+at+n,(region_count-at-n)*sizeof(*regions)); region_count-=n;
+}
+/* The guest range is reserved before anything else can be placed there (runtime_start). */
+void runtime_memory_reserve(void) {
+    if (region_count) return;
+    if (!VirtualAlloc2(NULL,(void *)USER_MIN,USER_MAX-USER_MIN,MEM_RESERVE|MEM_RESERVE_PLACEHOLDER,PAGE_NOACCESS,NULL,0))
+        win_fail("reserving the PS4 address range (link with --disable-high-entropy-va)",USER_MIN,USER_MAX-USER_MIN);
+    region_insert(0,(HostRegion){USER_MIN,USER_MAX,0,0});
+}
+static void view_map(const HostRegion *r, DWORD protect) {
+    DWORD initial=protect==PAGE_NOACCESS ? PAGE_READWRITE : protect, old;
+    if (!MapViewOfFile3(section,GetCurrentProcess(),(void *)r->start,r->phys,r->end-r->start,MEM_REPLACE_PLACEHOLDER,initial,NULL,0))
+        win_fail("MapViewOfFile3",r->start,r->end-r->start);
+    if (initial!=protect && !VirtualProtect((void *)r->start,r->end-r->start,protect,&old))
+        win_fail("VirtualProtect",r->start,r->end-r->start);
+}
+static size_t save_protections(uintptr_t start, uintptr_t end, ProtRun **runs, size_t count, size_t *capacity) {
+    for (uintptr_t at=start; at<end;) {
+        MEMORY_BASIC_INFORMATION m;
+        if (!VirtualQuery((void *)at,&m,sizeof(m))) win_fail("VirtualQuery",at,0);
+        uintptr_t next=(uintptr_t)m.BaseAddress+m.RegionSize;
+        if (next>end) next=end;
+        if (count==*capacity) { *capacity=*capacity ? *capacity*2 : 16; *runs=realloc(*runs,*capacity*sizeof(**runs)); }
+        (*runs)[count++]=(ProtRun){at,next,m.Protect};
+        at=next;
+    }
+    return count;
+}
+/* Leaves [a,b) as exactly one unmapped placeholder; returns its region index. */
+static size_t carve_host(uintptr_t a, uintptr_t b) {
+    size_t first=region_index(a), last=first;
+    if (first==region_count || regions[first].start>a) win_fail("guest range outside the reservation",a,b-a);
+    while (last<region_count && regions[last].start<b) ++last;
+    if (regions[last-1].end<b) win_fail("guest range outside the reservation",a,b-a);
+    uintptr_t lo=regions[first].start, hi=regions[last-1].end;
+    HostRegion left=regions[first], right=regions[last-1];
+    int keep_left=left.mapped && lo<a, keep_right=right.mapped && b<hi;
+    if (first==last-1 && !left.mapped && lo==a && hi==b) return first;
+    ProtRun *runs=NULL; size_t nruns=0, capacity=0, left_runs=0;
+    if (keep_left) left_runs=nruns=save_protections(lo,a,&runs,nruns,&capacity);
+    if (keep_right) nruns=save_protections(b,hi,&runs,nruns,&capacity);
+    for (size_t i=first;i<last;++i) if (regions[i].mapped) {
+        if (!UnmapViewOfFile2(GetCurrentProcess(),(void *)regions[i].start,MEM_PRESERVE_PLACEHOLDER))
+            win_fail("UnmapViewOfFile2",regions[i].start,regions[i].end-regions[i].start);
+    }
+    if (last-first>1 && !VirtualFree((void *)lo,hi-lo,MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS))
+        win_fail("coalescing placeholders",lo,hi-lo);
+    region_erase(first,last-first);
+    region_insert(first,(HostRegion){lo,hi,0,0});
+    size_t at=first;
+    if (lo<a) {
+        if (!VirtualFree((void *)lo,a-lo,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) win_fail("splitting a placeholder",lo,a-lo);
+        regions[at].end=a;
+        region_insert(at+1,(HostRegion){a,hi,0,0});
+        if (keep_left) {
+            regions[at].phys=left.phys; regions[at].mapped=1;
+            view_map(&regions[at],PAGE_READWRITE);
+        }
+        ++at;
+    }
+    if (b<hi) {
+        if (!VirtualFree((void *)a,b-a,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)) win_fail("splitting a placeholder",a,b-a);
+        regions[at].end=b;
+        region_insert(at+1,(HostRegion){b,hi,0,0});
+        if (keep_right) {
+            regions[at+1].phys=right.phys+(b-right.start); regions[at+1].mapped=1;
+            view_map(&regions[at+1],PAGE_READWRITE);
+        }
+    }
+    for (size_t i=0;i<nruns;++i) {
+        DWORD old;
+        if (runs[i].protect!=PAGE_READWRITE && !VirtualProtect((void *)runs[i].start,runs[i].end-runs[i].start,runs[i].protect,&old))
+            win_fail("restoring page protection",runs[i].start,runs[i].end-runs[i].start);
+    }
+    (void)left_runs;
+    free(runs);
+    return at;
+}
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+    size_t i=carve_host(address,address+size);
+    if (reserved) return 0;
+    regions[i].phys=phys; regions[i].mapped=1;
+    view_map(&regions[i],win_prot(prot));
+    return 0;
+}
+static int host_unmap(uintptr_t address, uint64_t size) { carve_host(address,address+size); return 0; }
+static int host_protect(uintptr_t address, uint64_t size, int prot) {
+    DWORD protect=win_prot(prot), old;
+    uintptr_t end=address+size;
+    for (size_t i=region_index(address); i<region_count && regions[i].start<end; ++i) {
+        if (!regions[i].mapped) continue;
+        uintptr_t a=regions[i].start>address ? regions[i].start : address, b=regions[i].end<end ? regions[i].end : end;
+        if (!VirtualProtect((void *)a,b-a,protect,&old)) return -1;
+    }
+    return 0;
+}
+/* Released pages read as zero when reused, like the memfd's punched holes. */
+static void host_discard(uint64_t phys, uint64_t size) { memset(backing_base+phys,0,size); }
+/* Direct memory occupies [0,POOL_SIZE) of the section, flexible memory [POOL_SIZE,+FLEX_SPAN). */
+static int pool(void) {
+    if (backing_base) return 0;
+    runtime_memory_reserve();
+    uint64_t bytes=POOL_SIZE+FLEX_SPAN;
+    section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
+    if (!section) { fprintf(stderr,"Runtime: cannot create %" PRIu64 " MiB of guest memory (error %lu); is the page file large enough?\n",bytes>>20,GetLastError()); return -1; }
+    backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
+    return backing_base ? 0 : -1;
+}
+#else
+/* GOW3_IOS also builds Mac Play. Keep that target on the Mac shared
+ * memory object: flushing a file-backed pool can stall unrelated guest
+ * stores together. Only the mobile container needs a temporary file. */
+#if defined(GOW3_IOS) && !TARGET_OS_OSX
+#define G3_CONTAINER_POOL 1
+#else
+#define G3_CONTAINER_POOL 0
+#endif
+/* Direct memory occupies [0,POOL_SIZE), flexible memory [POOL_SIZE,+FLEX_SPAN). */
+static int pool(void) {
+    if (pool_fd>=0) return 0;
+#if G3_CONTAINER_POOL
+    /* Anonymous file backing in the app container, without a global shm name. */
+    const char *tmp=getenv("TMPDIR");
+    char name[PATH_MAX];
+    if (!tmp || snprintf(name,sizeof(name),"%s/g3-direct-XXXXXX",tmp)>=PATH_MAX) return -1;
+    pool_fd=mkstemp(name);
+    if (pool_fd>=0) { unlink(name); fcntl(pool_fd,F_SETFD,FD_CLOEXEC); }
+#elif defined(__APPLE__)
+    char name[96];
+    snprintf(name,sizeof(name),"/gow3-%d-%08x",getpid(),arc4random());
+    pool_fd=shm_open(name,O_CREAT|O_EXCL|O_RDWR,0600);
+    if (pool_fd>=0 && (shm_unlink(name) || fcntl(pool_fd,F_SETFD,FD_CLOEXEC)<0)) {
+        close(pool_fd);
+        pool_fd=-1;
+        return -1;
+    }
+#else
+    pool_fd=memfd_create("gow3-guest-memory", MFD_CLOEXEC);
+#endif
+    if (pool_fd<0) return -1;
+    if (ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) {
+        close(pool_fd);
+        pool_fd=-1;
+        return -1;
+    }
+#if !G3_CONTAINER_POOL
+    void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
+    if (view==MAP_FAILED) { close(pool_fd); pool_fd=-1; return -1; }
+    backing_base=view;
+#endif
+    return 0;
+}
+void runtime_memory_reserve(void) {}
+#ifdef __APPLE__
+/* Reserve only holes in our VMA table, without overwriting unrelated mappings.
+ * On failure roll back reservations, leaving existing mappings untouched. */
+static int reserve_holes(uintptr_t address,uint64_t size,int rollback) {
+    uintptr_t end=address+size, at=address;
+    for (size_t i=0;at<end;++i) {
+        if (i<vma_count && vmas[i].end<=at) continue;
+        uintptr_t stop=i<vma_count && vmas[i].start<end ? vmas[i].start : end;
+        if (stop>at) {
+#ifdef GOW3_IOS
+            vm_address_t hole=at;
+            if (rollback) vm_deallocate(mach_task_self(),hole,stop-at);
+            else if (vm_allocate(mach_task_self(),&hole,stop-at,VM_FLAGS_FIXED)!=KERN_SUCCESS) {
+#else
+            mach_vm_address_t hole=at;
+            if (rollback) mach_vm_deallocate(mach_task_self(),hole,stop-at);
+            else if (mach_vm_allocate(mach_task_self(),&hole,stop-at,VM_FLAGS_FIXED)!=KERN_SUCCESS) {
+#endif
+                reserve_holes(address,at-address,1); return -1;
+            }
+        }
+        at=i<vma_count && vmas[i].end>stop ? vmas[i].end : stop;
+    }
+    return 0;
+}
+#endif
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+#ifdef __APPLE__
+    if (reserve_holes(address,size,0)) return -1;
+#endif
+    void *mapped = !reserved
+        ? mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)
+        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED,-1,0);
+#ifdef __APPLE__
+    if (mapped==MAP_FAILED) reserve_holes(address,size,1);
+#endif
+    return mapped==MAP_FAILED ? -1 : 0;
+}
+static int host_unmap(uintptr_t address, uint64_t size) { return munmap((void *)address,size); }
+static int host_protect(uintptr_t address, uint64_t size, int prot) { return mprotect((void *)address,size,prot); }
+static void host_discard(uint64_t phys, uint64_t size) {
+#if G3_CONTAINER_POOL
+    /* No whole-pool alias on mobile. Zero released regions in bounded chunks
+     * through the shared file, so any surviving aliases see the same bytes. */
+    static const uint8_t zero[65536]={0};
+    while (size) {
+        ssize_t n=pwrite(pool_fd,zero,size>sizeof(zero) ? sizeof(zero) : size,(off_t)phys);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) { gow3_ios_post_stop("Unable to recycle guest memory"); break; }
+        phys+=n;
+        size-=n;
+    }
+#elif defined(__APPLE__)
+    /* Shared backing means every surviving alias observes the zeroing. */
+    memset(backing_base+phys,0,size);
+#else
+    fallocate(pool_fd,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,(off_t)phys,(off_t)size);
+#endif
+}
+#endif
+static void queue_hook(int kind, uintptr_t address, uint64_t size) {
+    GpuRange hook = kind==HOOK_MAP ? hook_map : kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
+    if (!hook) return;
+    if (pending_count==pending_capacity) {
+        if (pending_capacity > SIZE_MAX / sizeof(*pending) / 2) {
+            fputs("STOP: GPU notification capacity overflow\n",stderr); exit(21);
+        }
+        size_t capacity=pending_capacity ? pending_capacity*2 : 64;
+        PendingHook *next=realloc(pending,capacity*sizeof(*pending));
+        if (!next) { fputs("STOP: GPU notification allocation failed\n",stderr); exit(21); }
+        pending=next; pending_capacity=capacity;
+    }
+    pending[pending_count++]=(PendingHook){kind,address,size};
+}
+/* Runs queued GPU notifications; callers invoke it after dropping the lock. */
+static void flush_hooks(void) {
+    for (;;) {
+        write_lock();
+        if (!pending_count) { write_unlock(); return; }
+        PendingHook h=pending[0];
+        memmove(pending,pending+1,--pending_count*sizeof(*pending));
+        GpuRange hook = h.kind==HOOK_MAP ? hook_map : h.kind==HOOK_UNMAP ? hook_unmap : hook_invalidate;
+        write_unlock();
+        if (hook) hook(h.address,h.size);
+    }
+}
+static int flex_test(uint64_t page) { return (int)((flex_bitmap[page/64]>>(page%64))&1); }
+static void flex_set(uint64_t first, uint64_t count, int used) {
+    for (uint64_t p=first;p<first+count;++p) {
+        if (used) flex_bitmap[p/64]|=UINT64_C(1)<<(p%64); else flex_bitmap[p/64]&=~(UINT64_C(1)<<(p%64));
+    }
+}
+static uint64_t flex_alloc(uint64_t size) {
+    uint64_t pages=size/PAGE, total=FLEX_SPAN/PAGE, run=0;
+    for (uint64_t p=0;p<total;++p) {
+        run = flex_test(p) ? 0 : run+1;
+        if (run==pages) { flex_set(p+1-pages,pages,1); return POOL_SIZE+(p+1-pages)*PAGE; }
+    }
+    return UINT64_MAX;
+}
+static void flex_free(uint64_t phys, uint64_t size) {
+    flex_set((phys-POOL_SIZE)/PAGE,size/PAGE,0);
+    host_discard(phys,size);
+}
+static size_t vma_index(uintptr_t a) { /* first VMA with end > a */
+    size_t lo=0, hi=vma_count;
+    while (lo<hi) { size_t mid=(lo+hi)/2; if (vmas[mid].end<=a) lo=mid+1; else hi=mid; }
+    return lo;
+}
+static int vma_insert(size_t at, Vma v) {
+    if (vma_count==vma_capacity) {
+        size_t capacity=vma_capacity ? vma_capacity*2 : 256;
+        Vma *next=realloc(vmas,capacity*sizeof(*vmas));
+        if (!next) return -1;
+        vmas=next; vma_capacity=capacity;
+    }
+    memmove(vmas+at+1,vmas+at,(vma_count-at)*sizeof(*vmas));
+    vmas[at]=v; ++vma_count; return 0;
+}
+static void vma_erase(size_t at, size_t n) {
+    memmove(vmas+at,vmas+at+n,(vma_count-at-n)*sizeof(*vmas)); vma_count-=n;
+}
+static int split_at(uintptr_t a) {
+    size_t i=vma_index(a);
+    if (i==vma_count || vmas[i].start>=a) return 0;
+    Vma right=vmas[i];
+    right.start=a;
+    if (right.kind!=KIND_RESERVED) right.phys+=a-vmas[i].start;
+    vmas[i].end=a;
+    return vma_insert(i+1,right);
+}
+/* Range [start,end) split on its edges; returns the first index inside it. */
+static size_t carve(uintptr_t start, uintptr_t end, int *error) {
+    *error = split_at(start) || split_at(end);
+    return vma_index(start);
+}
+static int covered(uintptr_t start, uintptr_t end, int allow_reserved) {
+    size_t i=vma_index(start); uintptr_t at=start;
+    for (; at<end; ++i) {
+        if (i==vma_count || vmas[i].start>at || (!allow_reserved && vmas[i].kind==KIND_RESERVED)) return 0;
+        at=vmas[i].end;
+    }
+    return 1;
+}
+static int overlaps(uintptr_t start, uintptr_t end, int ignore_reserved) {
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+        if (!ignore_reserved || vmas[i].kind!=KIND_RESERVED) return 1;
+    return 0;
+}
+#ifdef GOW3_IOS
+/* A desktop virtual address hint can lie outside the mobile process address
+ * space. Reserve aligned pages with the kernel and replace only owned pages. */
+static uintptr_t place_mobile(uint64_t size, uint64_t alignment, int kind, int prot, uint64_t phys) {
+    const uint64_t limit=UINT64_C(1)<<40;
+    if (!size || size>=limit || alignment>=limit-size) return 0;
+    vm_address_t base=0;
+    size_t full=size+alignment-PAGE;
+    if (vm_allocate(mach_task_self(),&base,full,VM_FLAGS_ANYWHERE)!=KERN_SUCCESS) return 0;
+    uintptr_t start=align_up(base,alignment);
+    if (start>limit-size || (kind==KIND_RESERVED
+        ? mprotect((void *)start,size,PROT_NONE)!=0
+        : mmap((void *)start,size,host_prot(prot),MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)==MAP_FAILED)) {
+        vm_deallocate(mach_task_self(),base,full);
+        return 0;
+    }
+    if (start>base) vm_deallocate(mach_task_self(),base,start-base);
+    if (start+size<base+full) vm_deallocate(mach_task_self(),start+size,base+full-start-size);
+    return start;
+}
+#else
+/* First-fit search in the PS4 user range, starting from the hint. */
+static uintptr_t find_free(uintptr_t hint, uint64_t size, uint64_t alignment) {
+    uintptr_t at=align_up(hint<USER_MIN ? USER_MIN : hint, alignment);
+    for (size_t i=vma_index(at); at+size<=USER_MAX; ++i) {
+        if (i==vma_count || vmas[i].start>=at+size) return at;
+        at=align_up(vmas[i].end,alignment);
+    }
+    return 0;
+}
+#endif
+static void drop_range(uintptr_t start, uintptr_t end) {
+    int error; size_t i=carve(start,end,&error), n=0;
+    while (i+n<vma_count && vmas[i+n].end<=end && vmas[i+n].start>=start) {
+        if (vmas[i+n].kind==KIND_FLEXIBLE) {
+            flexible_bytes-=vmas[i+n].end-vmas[i+n].start;
+            flex_free(vmas[i+n].phys,vmas[i+n].end-vmas[i+n].start);
+        }
+        ++n;
+    }
+    vma_erase(i,n);
+}
+/* A MAP_FIXED over guest mappings replaces them, so the GPU retires its view of the range first,
+ * while the old pages are still mapped, as direct_unmap does: the GPU's unmap can write
+ * GPU-modified data back to the guest (readbacks), and that has to land in the old pages, not in
+ * the mapping that replaces them. Runs without the lock, since the GPU's unmap waits for threads
+ * that take it. The GPU's unmap cannot be undone (its texture cache frees the images and cancels
+ * pending readbacks), so callers run the map's own checks first and retire only a map that passes
+ * them, and place's checks are repeated here. Returns whether the GPU was told; the caller then
+ * calls announce_mapped_locked when the map still fails (out of memory, or a host mapping error),
+ * so the GPU gets back the mappings that stay. */
+static int retire_fixed(const void *address, uint64_t size, int flags) {
+    if (!hook_unmap || !(flags & MAP_FIXED_FLAG) || (flags & MAP_NO_OVERWRITE)) return 0;
+    uintptr_t start=(uintptr_t)address;
+    if (!start || start%PAGE || !size) return 0;
+    uint64_t length=align_up(size,PAGE);
+    read_lock();
+    /* Darwin's host_map reserves only holes in our table and refuses foreign mappings
+     * through reserve_holes. If that fails, the caller reannounces the surviving guest
+     * mappings. Do not import the upstream Windows DLL reservation table here. */
+    int mapped=overlaps(start,start+length,1);
+    read_unlock();
+    if (mapped) hook_unmap(start,length);
+    return mapped;
+}
+/* The GPU hears again about the mappings in a range retire_fixed retired for a map that failed. */
+static void announce_mapped_locked(const void *address, uint64_t size) {
+    uintptr_t start=(uintptr_t)address, end=start+align_up(size,PAGE);
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+        if (vmas[i].kind!=KIND_RESERVED) {
+            uintptr_t a=vmas[i].start>start ? vmas[i].start : start;
+            uintptr_t b=vmas[i].end<end ? vmas[i].end : end;
+            queue_hook(HOOK_MAP,a,b-a);
+        }
+}
+/* Places a host mapping; with MAP_FIXED it replaces what the guest had there. Callers that map
+ * memory the GPU can see with MAP_FIXED call retire_fixed first. */
+static int32_t place(void **inout, uint64_t size, int prot, int flags, uint64_t alignment,
+                     int kind, int type, uint64_t phys) {
+    uintptr_t address=(uintptr_t)*inout;
+    if (flags & MAP_FIXED_FLAG) {
+        if (!address || address%PAGE) return INVALID;
+        if ((flags & MAP_NO_OVERWRITE) && overlaps(address,address+size,1)) return NO_MEMORY;
+    } else {
+#ifdef GOW3_IOS
+        address=place_mobile(size,alignment,kind,prot,phys);
+#else
+        address=find_free(address,size,alignment);
+#endif
+        if (!address) return NO_MEMORY;
+    }
+#ifdef GOW3_IOS
+    if (flags & MAP_FIXED_FLAG)
+#endif
+    if (host_map(address,size,host_prot(prot),kind==KIND_RESERVED,phys)) return NO_MEMORY;
+    /* Mappings replaced here (their GPU buffers and images were retired by retire_fixed, found
+     * when a game maps pool chunks over themselves on a level reload) count for the report. */
+    if ((flags & MAP_FIXED_FLAG) && kind!=KIND_RESERVED)
+        for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i)
+            if (vmas[i].kind!=KIND_RESERVED) ++fixed_replaced;
+    void *mapped=(void *)address;
+    drop_range(address,address+size);
+    if (vma_insert(vma_index(address),(Vma){address,address+size,kind,prot,type,phys})) return NO_MEMORY;
+    if (kind==KIND_FLEXIBLE) flexible_bytes+=size;
+    if (kind!=KIND_RESERVED) queue_hook(HOOK_MAP,address,size);
+    *inout=mapped;
+    return 0;
+}
+static int block_type(uint64_t phys) {
+    for (int i=0;i<LIMIT;++i)
+        if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) return blocks[i].type;
+    return -1;
+}
+static int direct_range_allocated(uint64_t phys, uint64_t size) {
+    for (uint64_t at=phys; at<phys+size;) {
+        int found=0;
+        for (int i=0;i<LIMIT;++i) if (blocks[i].used && at>=blocks[i].start && at-blocks[i].start<blocks[i].size) {
+            at=blocks[i].start+blocks[i].size; found=1; break;
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+static ABI uint64_t direct_size(void) { return POOL_SIZE; }
+static int32_t allocation_error(uint64_t size,int32_t error) {
+#ifdef GOW3_IOS
+    if (size>=(128u<<20)) gow3_ios_stop("Insufficient space for the game memory pool");
+#else
+    (void)size;
+#endif
+    return error;
+}
+static ABI int32_t direct_allocate(int64_t low, int64_t high, uint64_t size,
+                                  uint64_t alignment, int type, int64_t *out) {
+    if (!alignment) alignment = PAGE;
+    if (!out || low < 0 || high < 0 || !size || size % PAGE || !valid_alignment(alignment) || type < 0 || type > 10)
+        return INVALID;
+    uint64_t end = (uint64_t)high < POOL_SIZE ? (uint64_t)high : POOL_SIZE;
+    if ((uint64_t)low >= end || size > end - (uint64_t)low) return allocation_error(size,NO_SPACE);
+    write_lock();
+    if (pool()) { write_unlock(); return allocation_error(size,NO_MEMORY); }
+    uint64_t start = align_up((uint64_t)low, alignment);
+    int slot = -1;
+    for (int i=0; i<LIMIT; ++i) if (!blocks[i].used) { slot=i; break; }
+    for (;;) {
+        if (slot<0 || start > end || size > end-start) { write_unlock(); return allocation_error(size,NO_SPACE); }
+        int overlap = 0;
+        for (int i=0; i<LIMIT; ++i) {
+            Block b = blocks[i];
+            if (b.used && start < b.start+b.size && b.start < start+size) {
+                start = align_up(b.start+b.size, alignment); overlap = 1; break;
+            }
+        }
+        if (!overlap) break;
+    }
+    blocks[slot] = (Block){start, size, type, 1}; *out = (int64_t)start;
+    ++allocations; live_bytes += size;
+    write_unlock();
+    printf("Runtime: direct allocation offset=0x%" PRIx64 ", size=%" PRIu64 " bytes, type=%d\n", start, size, type);
+    return 0;
+}
+/* The checks map_direct_locked makes before it changes anything; direct_map and batch_map2 also
+ * run them before retire_fixed. */
+static int32_t direct_map_refused_locked(void *const *out, uint64_t size, int prot, int64_t physical,
+                                         uint64_t alignment) {
+    if (!alignment) alignment=PAGE;
+    if (!out || physical < 0 || (uint64_t)physical % PAGE || !size || size % PAGE || !valid_alignment(alignment) ||
+        (prot & ~0x37)) return INVALID;
+    if (!direct_range_allocated((uint64_t)physical,size)) return INVALID;
+    return 0;
+}
+static int32_t map_direct_locked(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+    int32_t refused=direct_map_refused_locked(out,size,prot,physical,alignment);
+    if (refused) return refused;
+    if (!alignment) alignment=PAGE;
+    int32_t result=place(out,size,prot,flags,alignment,KIND_DIRECT,block_type((uint64_t)physical),(uint64_t)physical);
+    if (!result) ++maps;
+    return result;
+}
+static ABI int32_t direct_map(void **out, uint64_t size, int prot, int flags, int64_t physical, uint64_t alignment) {
+    void *fixed=out ? *out : NULL;
+    read_lock();
+    int32_t refused=direct_map_refused_locked(out,size,prot,physical,alignment);
+    read_unlock();
+    int retired=!refused && retire_fixed(fixed,size,flags);
+    write_lock();
+    size_t replaced=fixed_replaced;
+    int32_t result=map_direct_locked(out,size,prot,flags,physical,alignment);
+    replaced=fixed_replaced-replaced;
+    if (result && retired) announce_mapped_locked(fixed,size);
+    write_unlock();
+    flush_hooks();
+    if (!result) printf("Runtime: mapped direct memory %p, size=%" PRIu64 ", prot=0x%x%s\n", *out, size, prot,
+                        replaced ? " (over a mapping)" : "");
+#ifdef GOW3_IOS
+    if (result && size >= (128u << 20))
+        gow3_ios_stop("Insufficient virtual address space for the game memory pool");
+#endif
+    return result;
+}
+static ABI int32_t direct_map_named(void **out, uint64_t size, int prot, int flags, int64_t physical,
+                                    uint64_t alignment, const char *name) {
+    (void)name; return direct_map(out,size,prot,flags,physical,alignment);
+}
+static int32_t unmap_locked(uintptr_t start, uint64_t size) {
+    if (start%PAGE || !size) return INVALID;
+    uint64_t end=start+align_up(size,PAGE);
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i)
+        if (vmas[i].kind!=KIND_RESERVED) {
+            uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+            queue_hook(HOOK_UNMAP,a,b-a);
+        }
+    for (size_t i=vma_index(start); i<vma_count && vmas[i].start<end; ++i) {
+        uintptr_t a=vmas[i].start>start ? vmas[i].start : start, b=vmas[i].end<end ? vmas[i].end : end;
+        if (host_unmap(a,b-a)) return INVALID;
+    }
+    drop_range(start,end);
+    return 0;
+}
+static ABI int32_t direct_unmap(void *address, uint64_t size) {
+    /* The GPU forgets the range before it disappears (as shadPS4's early GPU unmap). */
+    if (hook_unmap && !((uintptr_t)address%PAGE) && size) hook_unmap((uintptr_t)address,align_up(size,PAGE));
+    write_lock();
+    size_t before=pending_count;
+    int32_t result=unmap_locked((uintptr_t)address,size);
+    pending_count=before; /* already notified above */
+    write_unlock();
+    return result;
+}
+static ABI int32_t direct_release(uint64_t start, uint64_t size) {
+    if (start % PAGE || size % PAGE) return INVALID;
+    if (!size) return 0;
+    write_lock();
+    if (!direct_range_allocated(start,size)) { write_unlock(); return INVALID; }
+    /* Mappings of released physical pages disappear with them. */
+    for (size_t i=0; i<vma_count;) {
+        Vma v=vmas[i];
+        uint64_t length=v.end-v.start;
+        if (v.kind==KIND_DIRECT && v.phys<start+size && start<v.phys+length) {
+            uint64_t a=v.phys>start ? v.phys : start, b=v.phys+length<start+size ? v.phys+length : start+size;
+            unmap_locked(v.start+(a-v.phys),b-a);
+            i=vma_index(v.start);
+            continue;
+        }
+        ++i;
+    }
+    for (int i=0; i<LIMIT; ++i) {
+        Block *b=&blocks[i];
+        if (!b->used || b->start>=start+size || start>=b->start+b->size) continue;
+        uint64_t a=b->start>start ? b->start : start, e=b->start+b->size<start+size ? b->start+b->size : start+size;
+        Block left=*b, right=*b;
+        left.size=a-b->start; right.start=e; right.size=b->start+b->size-e;
+        b->used=0;
+        if (left.size) *b=left;
+        if (right.size) for (int j=0;j<LIMIT;++j) if (!blocks[j].used) { blocks[j]=right; break; }
+        live_bytes-=e-a;
+    }
+    host_discard(start,size); /* zero on reuse */
+    write_unlock();
+    flush_hooks();
+    return 0;
+}
+/* The checks map_flexible_locked makes before it changes anything (pool() aside: it needs the
+ * write lock, and it either has the pool or stops the game); map_flexible and batch_map2 also run
+ * them before retire_fixed. */
+static int32_t flexible_map_refused_locked(void *const *inout, uint64_t size, int prot) {
+    if (!inout || !size || size%PAGE || (prot & ~0x37)) return INVALID;
+    if (flexible_bytes+size>FLEXIBLE_SIZE) return NO_MEMORY;
+    return 0;
+}
+static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int flags) {
+    int32_t refused=flexible_map_refused_locked(inout,size,prot);
+    if (refused) return refused;
+    if (pool()) return NO_MEMORY;
+    uint64_t phys=flex_alloc(size);
+    if (phys==UINT64_MAX) return NO_MEMORY;
+    int32_t result=place(inout,size,prot,flags,PAGE,KIND_FLEXIBLE,0,phys);
+    if (result) flex_free(phys,size); else ++flexible_maps;
+    return result;
+}
+static ABI int32_t map_flexible(void **inout, uint64_t size, int prot, int flags) {
+    void *fixed=inout ? *inout : NULL;
+    read_lock();
+    int32_t refused=flexible_map_refused_locked(inout,size,prot);
+    read_unlock();
+    int retired=!refused && retire_fixed(fixed,size,flags);
+    write_lock();
+    int32_t result=map_flexible_locked(inout,size,prot,flags);
+    if (result && retired) announce_mapped_locked(fixed,size);
+    write_unlock();
+    flush_hooks();
+    if (!result) printf("Runtime: mapped flexible memory %p, size=%" PRIu64 ", prot=0x%x\n", *inout, size, prot);
+    else fprintf(stderr,"Runtime: flexible map of %" PRIu64 " bytes failed (0x%x), in use=%" PRIu64 "\n",
+                 size, (unsigned)result, flexible_bytes);
+    return result;
+}
+static ABI int32_t map_flexible_named(void **inout, uint64_t size, int prot, int flags, const char *name) {
+    (void)name; return map_flexible(inout,size,prot,flags);
+}
+static ABI int32_t release_flexible(void *address, uint64_t size) { return direct_unmap(address,size); }
+/* POSIX mmap as libc uses it: anonymous memory from the flexible pool. File mappings fail with
+ * ENODEV (no guest file descriptor can be mapped). */
+static ABI void *posix_mmap(void *address, uint64_t size, int prot, int flags, int fd, int64_t offset) {
+    if (!(flags & 0x1000) || fd!=-1 || offset) { *runtime_errno()=19; return (void *)-1; }
+    void *out=address;
+    int32_t r=map_flexible(&out,(size+PAGE-1)&~(PAGE-1),prot,flags & 0x10);
+    if (r) { *runtime_errno()=12; return (void *)-1; }
+    return out;
+}
+static ABI int32_t posix_msync(void *address, uint64_t size, int flags) { (void)address; (void)size; (void)flags; return 0; }
+static ABI int32_t reserve_range(void **inout, uint64_t size, int flags, uint64_t alignment) {
+    if (!alignment) alignment=PAGE;
+    if (!inout || !size || size%PAGE || !valid_alignment(alignment)) return INVALID;
+    write_lock();
+    if ((flags & MAP_FIXED_FLAG) && overlaps((uintptr_t)*inout,(uintptr_t)*inout+size,0)) {
+        write_unlock(); return NO_MEMORY;
+    }
+    int32_t result=place(inout,size,0,flags,alignment,KIND_RESERVED,0,0);
+    write_unlock();
+    if (!result) printf("Runtime: reserved virtual range %p, size=%" PRIu64 "\n", *inout, size);
+    return result;
+}
+static int32_t protect_locked(uintptr_t start, uint64_t size, int prot, int type) {
+    uintptr_t end=start+align_up(size,PAGE);
+    start&=~(uintptr_t)(PAGE-1);
+    if ((prot & ~0x37) || !covered(start,end,0)) return INVALID;
+    if (host_protect(start,end-start,host_prot(prot))) return INVALID;
+    int error; size_t i=carve(start,end,&error);
+    if (error) return NO_MEMORY;
+    for (; i<vma_count && vmas[i].start<end; ++i) { vmas[i].prot=prot; if (type>=0) vmas[i].type=type; }
+    queue_hook(HOOK_INVALIDATE,start,end-start);
+    ++protects;
+    return 0;
+}
+static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot) {
+    write_lock();
+    int32_t result=protect_locked((uintptr_t)address,size,prot,-1);
+    write_unlock();
+    flush_hooks();
+    return result;
+}
+static ABI int32_t query_protection(void *address, void **start, void **end, uint32_t *prot) {
+    read_lock();
+    size_t i=vma_index((uintptr_t)address);
+    if (i==vma_count || vmas[i].start>(uintptr_t)address || vmas[i].kind==KIND_RESERVED) {
+        read_unlock(); return ACCESS;
+    }
+    /* Report the whole contiguous run with identical protection. */
+    size_t first=i, last=i;
+    while (first && vmas[first-1].end==vmas[first].start && vmas[first-1].kind!=KIND_RESERVED && vmas[first-1].prot==vmas[i].prot) --first;
+    while (last+1<vma_count && vmas[last+1].start==vmas[last].end && vmas[last+1].kind!=KIND_RESERVED && vmas[last+1].prot==vmas[i].prot) ++last;
+    if (start) *start=(void *)vmas[first].start;
+    if (end) *end=(void *)vmas[last].end;
+    if (prot) *prot=(uint32_t)vmas[i].prot;
+    __atomic_add_fetch(&queries,1,__ATOMIC_RELAXED);
+    read_unlock();
+    return 0;
+}
+static ABI int32_t virtual_query(const void *address, int flags, VirtualQueryInfo *info, uint64_t info_size) {
+    if (!info || info_size!=sizeof(*info)) return INVALID;
+    read_lock();
+    size_t i=vma_index((uintptr_t)address);
+    if (i==vma_count || (vmas[i].start>(uintptr_t)address && !(flags & 1))) { read_unlock(); return ACCESS; }
+    Vma v=vmas[i];
+    memset(info,0,sizeof(*info));
+    info->start=v.start; info->end=v.end;
+    info->offset=v.kind==KIND_DIRECT ? v.phys : 0;
+    info->protection=v.prot; info->memory_type=v.type;
+    info->flags=(v.kind==KIND_FLEXIBLE ? 1u : 0) | (v.kind==KIND_DIRECT ? 2u : 0) | (v.kind!=KIND_RESERVED ? 16u : 0);
+    strcpy(info->name, v.kind==KIND_RESERVED ? "reserved" : v.kind==KIND_DIRECT ? "direct" : "flexible");
+    __atomic_add_fetch(&queries,1,__ATOMIC_RELAXED);
+    read_unlock();
+    return 0;
+}
+static ABI int32_t direct_memory_type(uint64_t phys, int *type, void **start, void **end) {
+    read_lock();
+    for (int i=0;i<LIMIT;++i) if (blocks[i].used && phys>=blocks[i].start && phys-blocks[i].start<blocks[i].size) {
+        if (type) *type=blocks[i].type;
+        if (start) *start=(void *)(uintptr_t)blocks[i].start;
+        if (end) *end=(void *)(uintptr_t)(blocks[i].start+blocks[i].size);
+        read_unlock(); return 0;
+    }
+    read_unlock();
+    return ACCESS;
+}
+static ABI int32_t batch_map2(BatchEntry *entries, int count, int *processed, int flags) {
+    if (!entries || count<0) return INVALID;
+    int32_t result=0; int done=0;
+    /* One entry at a time, so that a fixed map retires the GPU's view of what it replaces (without
+     * the lock, retire_fixed) only when it passes its checks and is about to run; the entries
+     * after a failed one never touch the GPU. */
+    for (; done<count; ++done) {
+        BatchEntry *e=&entries[done];
+        void *fixed=e->start;
+        int retired=0;
+        if (e->operation==0 || e->operation==3) {
+            read_lock();
+            int32_t refused=e->operation==0
+                ? direct_map_refused_locked(&e->start,e->length,(uint8_t)e->prot,(int64_t)e->offset,0)
+                : flexible_map_refused_locked(&e->start,e->length,(uint8_t)e->prot);
+            read_unlock();
+            retired=!refused && retire_fixed(fixed,e->length,flags);
+        }
+        write_lock();
+        switch (e->operation) {
+        case 0: result=map_direct_locked(&e->start,e->length,(uint8_t)e->prot,flags,(int64_t)e->offset,0); break;
+        case 1: result=unmap_locked((uintptr_t)e->start,e->length); break;
+        case 2: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,-1); break;
+        case 3: result=map_flexible_locked(&e->start,e->length,(uint8_t)e->prot,flags); break;
+        case 4: result=protect_locked((uintptr_t)e->start,e->length,(uint8_t)e->prot,e->type); break;
+        default: result=INVALID;
+        }
+        if (result && retired) announce_mapped_locked(fixed,e->length);
+        write_unlock();
+        flush_hooks();
+        if (result) break;
+    }
+    if (processed) *processed=done;
+    return result;
+}
+static ABI int32_t batch_map(BatchEntry *entries, int count, int *processed) {
+    return batch_map2(entries,count,processed,MAP_FIXED_FLAG);
+}
+static const RuntimeExport exports[]={
+    {"mmap",posix_mmap}, {"msync",posix_msync},
+    {"sceKernelGetDirectMemorySize",direct_size}, {"sceKernelAllocateDirectMemory",direct_allocate},
+    {"sceKernelMapDirectMemory",direct_map}, {"sceKernelMapNamedDirectMemory",direct_map_named},
+    {"sceKernelReleaseDirectMemory",direct_release}, {"sceKernelMunmap",direct_unmap}, {"munmap",direct_unmap},
+    {"sceKernelMapFlexibleMemory",map_flexible}, {"sceKernelMapNamedFlexibleMemory",map_flexible_named},
+    {"sceKernelReleaseFlexibleMemory",release_flexible}, {"sceKernelReserveVirtualRange",reserve_range},
+    {"sceKernelMprotect",kernel_mprotect}, {"sceKernelQueryMemoryProtection",query_protection},
+    {"sceKernelVirtualQuery",virtual_query}, {"sceKernelGetDirectMemoryType",direct_memory_type},
+    {"sceKernelBatchMap",batch_map}, {"sceKernelBatchMap2",batch_map2},
+};
+uintptr_t runtime_memory_resolve(const char *name) {
+    /* Direct-memory NIDs are exercised by test_runtime.c before names are loaded. */
+    if (!strcmp(name, "pO96TwzOm5E#libkernel")) return (uintptr_t)direct_size;
+    if (!strcmp(name, "rTXw65xmLIA#libkernel")) return (uintptr_t)direct_allocate;
+    if (!strcmp(name, "L-Q3LEjIbgA#libkernel")) return (uintptr_t)direct_map;
+    if (!strcmp(name, "MBuItvba6z8#libkernel")) return (uintptr_t)direct_release;
+    if (!strcmp(name, "cQke9UuBQOk#libkernel")) return (uintptr_t)direct_unmap;
+    return RUNTIME_LOOKUP(exports,name);
+}
+/* Host-owned memory the guest can see (image, stacks, trampolines) lives in
+ * [LOW_MIN, USER_MIN): PS4 code packs pointers into 40-bit fields. */
+#ifdef GOW3_IOS
+void *runtime_low_map(size_t size, int prot) {
+    /* The image is data for statically linked ARM64 functions. */
+    const uint64_t limit=UINT64_C(1)<<40;
+    if (!size || size > limit-PAGE || (prot & PROT_EXEC)) return NULL;
+    size=align_up(size,PAGE);
+    vm_address_t address=0;
+    if (vm_allocate(mach_task_self(),&address,size,VM_FLAGS_ANYWHERE)!=KERN_SUCCESS) return NULL;
+    if (address>limit-size || mprotect((void *)address,size,prot)) {
+        vm_deallocate(mach_task_self(),address,size);
+        return NULL;
+    }
+    return (void *)address;
+}
+#else
+#ifdef GOW3_ARM64
+#define LOW_MIN UINT64_C(0xf400000000)
+#define LOW_MAX UINT64_C(0xfc00000000)
+#else
+#define LOW_MIN UINT64_C(0x0800000000)
+#define LOW_MAX USER_MIN
+#endif
+static uintptr_t low_next=LOW_MIN;
+void *runtime_low_map(size_t size, int prot) {
+    size=align_up(size,PAGE);
+    write_lock();
+#ifdef _WIN32
+    void *p=NULL;
+    while (!p && low_next+size<=LOW_MAX) {
+        p=VirtualAlloc((void *)low_next,size,MEM_RESERVE|MEM_COMMIT,win_prot(prot));
+        low_next+=size+UINT64_C(65536); /* unmapped gap catches overruns; allocation granularity */
+    }
+    write_unlock();
+    return p;
+#else
+    void *p=MAP_FAILED;
+    while (low_next+size<=LOW_MAX) {
+#ifdef __APPLE__
+        mach_vm_address_t address=low_next;
+        if (mach_vm_allocate(mach_task_self(),&address,size,VM_FLAGS_FIXED)==KERN_SUCCESS) {
+            p=(void *)(uintptr_t)address;
+            if (mprotect(p,size,prot)) { mach_vm_deallocate(mach_task_self(),address,size); p=MAP_FAILED; }
+        }
+#else
+        p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+#endif
+        low_next+=size+PAGE; /* unmapped gap catches overruns */
+        if (p!=MAP_FAILED) break;
+    }
+    write_unlock();
+    return p==MAP_FAILED ? NULL : p;
+#endif
+}
+#endif
+/* ---- GPU library interface (gpu/shim/gow3gpu.cpp) ---- */
+/* Optimizations switched off at run time (diagnostics): the number in the file named by
+ * GOW3_TOGGLE_FILE, re-read every 250 ms. Bits: 1 region cache, 2 fetch shader cache,
+ * 4 page tracking early exit, 8 pending-op poll limit, 16 threaded Vulkan recording,
+ * 32 texture descriptor cache, 64 lock-free upload check, 128 image lookup cache,
+ * 256 buffer uploads on the recording thread, 512 barrier tracker insert memo,
+ * 1024 texture binding memo, 2048 page-granular read tracking for barriers,
+ * 4096 resource sharps read by the draw-preparation workers,
+ * 8192 prepared draws from the draw-preparation workers,
+ * 16384 small read-only buffer copies on the recording thread,
+ * 32768 hot pages (opt-in with GOW3_HOT_PAGES=1),
+ * 65536 unprotect the 256 KiB window around a guest write fault (GOW3_FAULT_WINDOW KiB),
+ * 131072 large guest memory copies split across copy threads (GOW3_COPY_THREADS),
+ * 262144 with GOW3_ASYNC_FENCES=1: wait for guest copies at fences again,
+ * 524288 small guest copies batched for the copy threads instead of the recording thread,
+ * 1073741824 the lock-free UpdateImage path for clean, tracked images. */
+/* Bits 32 and up: the draw pipeline and related GPU thread work (gpu/shim/gow3_toggles.h). */
+uint64_t runtime_disabled_optimizations;
+/* Speculative readers of guest memory (GPU draw-preparation workers) register a recovery
+ * point: a fault on that thread jumps back to it instead of terminating (probe.c). */
+__thread sigjmp_buf *runtime_fault_recover;
+static void *toggle_watcher(void *path) {
+    for (unsigned long long last=ULLONG_MAX;;) {
+        FILE *f=fopen(path,"r");
+        unsigned long long value=0;
+        if (f) { if (fscanf(f,"%llu",&value)!=1) value=0; fclose(f); }
+        if (value!=last) {
+            __atomic_store_n(&runtime_disabled_optimizations,(uint64_t)value,__ATOMIC_RELEASE);
+            printf("Runtime: disabled optimizations mask=%llu\n",value);
+            last=value;
+        }
+#ifdef _WIN32
+        compat_sleep_ns(250000000);
+#else
+        struct timespec t={0,250000000}; nanosleep(&t,NULL);
+#endif
+    }
+    return NULL;
+}
+void runtime_memory_set_gpu_hooks(GpuRange map, GpuRange unmap, GpuRange invalidate) {
+    const char *toggles=getenv("GOW3_TOGGLE_FILE");
+    static pthread_t watcher;
+    if (toggles && !watcher) pthread_create(&watcher,NULL,toggle_watcher,(void *)toggles);
+    write_lock();
+    hook_map=map; hook_unmap=unmap; hook_invalidate=invalidate;
+    for (size_t i=0;i<vma_count;++i) if (vmas[i].kind!=KIND_RESERVED) queue_hook(HOOK_MAP,vmas[i].start,vmas[i].end-vmas[i].start);
+    write_unlock();
+    flush_hooks();
+}
+/* Writes through the backing view; failure leaves all bytes untouched so callers
+ * can fall back without repeating an already-visible partial completion write. */
+static int write_backing_locked(uintptr_t address, const void *data, uint64_t size, uint64_t *physical) {
+    if (!size) return 1;
+    if (size>UINTPTR_MAX-address) return 0;
+    const uintptr_t end=address+size;
+    const size_t first=vma_index(address);
+    size_t i=first;
+    for (uintptr_t at=address; at<end; ++i) {
+        if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) {
+            return 0;
+        }
+#ifdef GOW3_IOS
+        if (!(host_prot(vmas[i].prot)&PROT_WRITE)) return 0;
+#endif
+        at=vmas[i].end<end ? vmas[i].end : end;
+    }
+    i=first;
+    for (uintptr_t at=address; at<end; ++i) {
+        uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+        if (physical) {
+            uint64_t part=vmas[i].phys+(at-vmas[i].start);
+            if (at==address) *physical=part;
+            else if (part!=*physical+(at-address)) *physical=UINT64_MAX;
+        }
+#ifdef GOW3_IOS
+        runtime_store_once((void *)at,
+#else
+        runtime_store_once(backing_base+vmas[i].phys+(at-vmas[i].start),
+#endif
+                           (const unsigned char *)data+(at-address),n);
+        at+=n;
+    }
+    return 1;
+}
+int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
+    return runtime_memory_write_backing_tracked(address,data,size,NULL);
+}
+int runtime_memory_write_backing_tracked(uintptr_t address, const void *data, uint64_t size, uint64_t *physical) {
+    if (physical) *physical=UINT64_MAX;
+    if (!size) return 1;
+    read_lock();
+    int ok=write_backing_locked(address,data,size,physical);
+    read_unlock();
+#if G3_PLAY_ASPECT
+    if (ok && atomic_load_explicit(&g3TraceActive,memory_order_relaxed))
+        g3TraceWrite(address,size,G3TraceBacking);
+#endif
+    return ok;
+}
+int runtime_memory_write_backing_if_generation(uintptr_t address, const void *data, uint64_t size,
+                                               uint64_t expected, uint64_t *physical) {
+    if (physical) *physical=UINT64_MAX;
+    if (expected&1) return 0;
+    read_lock();
+    int ok=__atomic_load_n(&table_generation,__ATOMIC_RELAXED)==expected &&
+           write_backing_locked(address,data,size,physical);
+    read_unlock();
+#if G3_PLAY_ASPECT
+    if (ok && atomic_load_explicit(&g3TraceActive,memory_order_relaxed))
+        g3TraceWrite(address,size,G3TraceReadback);
+#endif
+    return ok;
+}
+
+#if defined(GOW3_IOS)
+/* The common 32-bit tiled transfer has a private linear readback and an
+ * immutable, row-major offset table. Prove that every store can succeed
+ * before writing anything. Other mappings retain the run writer's exact
+ * failure prefix, and tracing retains its individual range notifications. */
+int runtime_memory_write_pixels32(uintptr_t base,const uint32_t *map,size_t count,
+                                  const uint8_t *packed,uint64_t *physical) {
+    if (!base || (base&3) || !map || !packed || !physical || !count ||
+        count>2u*1024*1024 || count*4>UINTPTR_MAX-(uintptr_t)packed ||
+        count*4>UINTPTR_MAX-(uintptr_t)map) return 0;
+#if G3_PLAY_ASPECT
+    if (atomic_load_explicit(&g3TraceActive,memory_order_relaxed)) return 0;
+#endif
+    uint32_t highest=0,bits=0;
+    for (size_t i=0;i<count;i++) {
+        if (map[i]>highest) highest=map[i];
+        bits|=map[i];
+    }
+    if ((bits&3) || (uint64_t)highest+4>UINTPTR_MAX-base) return 0;
+    read_lock();
+    size_t j=vma_index(base);
+    if (j>=vma_count || vmas[j].start>base || vmas[j].end<base+highest+4 ||
+        vmas[j].kind==KIND_RESERVED || !(host_prot(vmas[j].prot)&PROT_WRITE)) {
+        read_unlock();
+        return 0;
+    }
+    *physical=vmas[j].phys+(base-vmas[j].start);
+    // Keep the same aligned 64/32-bit release stores as runtime_store_once,
+    // including odd starting columns and the last pixel of a clipped row.
+    for (size_t i=0;i<count;) {
+        uintptr_t at=base+map[i];
+        if (!(at&7) && i+1<count && map[i+1]==map[i]+4u) {
+            runtime_store_once((void *)at,packed+4*i,8);
+            i+=2;
+        } else {
+            runtime_store_once((void *)at,packed+4*i,4);
+            i++;
+        }
+    }
+    read_unlock();
+    return 1;
+}
+
+/* A tiled readback can have thousands of tiny, disjoint runs. Pin a bounded
+ * batch at once, retaining the existing prefix semantics and store ordering.
+ * One VMA normally covers a whole tile. Never infer access to a gap. */
+int runtime_memory_write_backing_runs(uintptr_t base,const uint32_t *runs,size_t count,
+                                      const void *packed,size_t packedBytes,size_t *completed,
+                                      uint64_t *physical) {
+    if (!completed || !physical) return 0;
+    *completed=0;
+    if (!count) return 1;
+    if (!base || !runs || !packed || count>256 || packedBytes>UINTPTR_MAX-(uintptr_t)packed) return 0;
+    size_t i=0,used=0;
+    uintptr_t start=0,end=0;
+    uint64_t origin=0;
+    read_lock();
+    // Record one physical destination per completed run under the same
+    // pin as its store. An unrelated VM edit after unlock must not discard
+    // every live Metal attachment. A fragmented run has no single address.
+    for (;i<count;i++) {
+        size_t offset=runs[2*i],size=runs[2*i+1];
+        if (!size || offset>UINTPTR_MAX-base || size>packedBytes-used) break;
+        uintptr_t at=base+offset;
+        if (size>UINTPTR_MAX-at) break;
+        const uint8_t *src=(const uint8_t *)packed+used;
+        if (at<start || at+size>end) {
+            size_t j=vma_index(at);
+            if (j>=vma_count || vmas[j].start>at || vmas[j].kind==KIND_RESERVED ||
+                !(host_prot(vmas[j].prot)&PROT_WRITE)) break;
+            start=vmas[j].start;
+            end=vmas[j].end;
+            origin=vmas[j].phys;
+        }
+        if (at+size<=end) {
+            physical[i]=origin+(at-start);
+            runtime_store_once((void *)at,src,size);
+        } else if (!write_backing_locked(at,src,size,physical+i)) break;
+        used+=size;
+    }
+    read_unlock();
+    *completed=i;
+#if G3_PLAY_ASPECT
+    if (atomic_load_explicit(&g3TraceActive,memory_order_relaxed))
+        for (size_t j=0;j<i;j++) g3TraceWrite(base+runs[2*j],runs[2*j+1],G3TraceReadback);
+#endif
+    return i==count;
+}
+#endif
+/* Host uploads must not fault on GPU-protected guest pages: a copy worker can
+ * otherwise wait for the GPU thread that is waiting for that very copy. Hold
+ * mappings stable while reading their backing; gaps/reservations read as zero. */
+static void read_backing_locked(uintptr_t address, void *data, uint64_t size) {
+    unsigned char *out=data;
+    for (uintptr_t at=address, end=address+size; at<end;) {
+        size_t i=vma_index(at);
+        if (i==vma_count) { memset(out+(at-address),0,end-at); break; }
+        if (vmas[i].start>at) {
+            uintptr_t gap=vmas[i].start<end ? vmas[i].start : end;
+            memset(out+(at-address),0,gap-at);
+            at=gap;
+            continue;
+        }
+        uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+        if (vmas[i].kind==KIND_RESERVED) memset(out+(at-address),0,n);
+#ifdef GOW3_IOS
+        /* The Metal backend takes a snapshot under the mapping lock and
+         * does not use the Vulkan GPU page fault tracker. */
+        else if (host_prot(vmas[i].prot)&PROT_READ) memcpy(out+(at-address),(const void *)at,n);
+        else memset(out+(at-address),0,n);
+#else
+        else memcpy(out+(at-address),backing_base+vmas[i].phys+(at-vmas[i].start),n);
+#endif
+        at+=n;
+    }
+}
+void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
+    if (!size) return;
+    if (size>UINTPTR_MAX-address) { memset(data,0,size); return; }
+    read_lock();
+    read_backing_locked(address,data,size);
+    read_unlock();
+}
+#if defined(GOW3_IOS)
+// Only the GNM command processor calls this after pending GPU writes
+// complete. Pin both guest mappings across the copy. Two different VAs
+// can refer to overlapping bytes, which memmove cannot infer from VAs.
+static int dma_permits(uintptr_t at,uint64_t size,int access) {
+    if (!at || !size || size>UINTPTR_MAX-at) return 0;
+    uintptr_t end=at+size;
+    for (size_t i=vma_index(at);at<end;++i) {
+        if (i>=vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED ||
+            !(host_prot(vmas[i].prot)&access)) return 0;
+        at=vmas[i].end;
+    }
+    return 1;
+}
+
+#if G3_AIR_WIDE_FIRST_RECT || G3_AIR_WIDE_1680_FIRST_DRAW || G3_AIR_NATIVE_43_FIRST_DRAW
+bool g3AirWideFragment(uintptr_t addr,void *out) {
+    read_lock();
+    bool ok=dma_permits(addr,16,PROT_READ);
+    if(ok) read_backing_locked(addr,out,16);
+    read_unlock();
+    return ok;
+}
+#endif
+
+int runtime_memory_dma(uintptr_t dst, uintptr_t src, uint32_t size,void *opaque,
+                       void (*apply)(void *,uint8_t *,const uint8_t *)) {
+    if (!size || !apply) return 0;
+    uint8_t local[256];
+    uint8_t *snapshot=src && size>sizeof(local) ? malloc(size) : local;
+    if (!snapshot) return 0;
+    read_lock();
+    int valid=dma_permits(dst,size,PROT_WRITE) && (!src || dma_permits(src,size,PROT_READ));
+    if (valid) {
+        if (src) memcpy(snapshot,(const void *)src,size);
+        apply(opaque,(uint8_t *)dst,snapshot);
+    }
+    read_unlock();
+    if (snapshot!=local) free(snapshot);
+#if G3_PLAY_ASPECT
+    if (valid && atomic_load_explicit(&g3TraceActive,memory_order_relaxed)) g3TraceWrite(dst,size,G3TraceDMA);
+#endif
+    return valid;
+}
+
+#if defined(__APPLE__)
+/* Address-to-pool cache adapted from nxnative's pc_get/pc_put in
+ * dm/gfx/nvn/nvn_mtl.m. It retains only validated address translations,
+ * not a Metal buffer or a pointer into the mutable VMA table. */
+enum { METAL_CACHE_BITS=8, METAL_CACHE_RECENT=8 };
+typedef struct {
+    uintptr_t lo, hi;
+    uint64_t physical, capacity;
+    int fd;
+} MetalTranslation;
+static __thread struct {
+    uint64_t generation;
+    unsigned next;
+    MetalTranslation recent[METAL_CACHE_RECENT], page[1u<<METAL_CACHE_BITS];
+} metal_cache;
+
+static unsigned metal_cache_slot(uintptr_t address) {
+    return (unsigned)(((uint64_t)(address>>12)*UINT64_C(0x9e3779b97f4a7c15))>>(64-METAL_CACHE_BITS));
+}
+static int metal_cache_fits(const MetalTranslation *entry,uintptr_t address,uint64_t size) {
+    return entry->hi && address>=entry->lo && address<entry->hi && size<=entry->hi-address;
+}
+// A snapshot holds the read lock throughout the copy and only needs
+// readability. Only the unlocked Metal window path needs a second
+// generation check and translation to physical addresses.
+static inline const MetalTranslation *metal_cache_find(uintptr_t address,uint64_t size,uint64_t generation) {
+    if ((generation&1) || metal_cache.generation!=generation) return NULL;
+    MetalTranslation *entry=&metal_cache.page[metal_cache_slot(address)];
+    if (!metal_cache_fits(entry,address,size)) {
+        const MetalTranslation *found=NULL;
+        for (unsigned i=0;i<METAL_CACHE_RECENT;++i)
+            if (metal_cache_fits(&metal_cache.recent[i],address,size)) { found=&metal_cache.recent[i]; break; }
+        if (!found) return NULL;
+        *entry=*found;
+    }
+    return entry;
+}
+static int metal_cache_get(uintptr_t address,uint64_t size,uint64_t *physical,uint64_t *capacity) {
+    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    const MetalTranslation *entry=metal_cache_find(address,size,generation);
+    if (!entry) return -1;
+    /* A writer may have started while the entry was being examined. */
+    if (__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE)!=generation) return -1;
+    *physical=entry->physical+(address-entry->lo);
+    *capacity=entry->capacity;
+    return entry->fd;
+}
+/* Caller holds the region-table read lock (or the writer's exclusive lock). */
+static void metal_cache_put(uint64_t generation,MetalTranslation entry,uintptr_t address) {
+    if (generation&1) return;
+    if (metal_cache.generation!=generation) {
+        memset(metal_cache.recent,0,sizeof(metal_cache.recent));
+        memset(metal_cache.page,0,sizeof(metal_cache.page));
+        metal_cache.generation=generation;
+        metal_cache.next=0;
+    }
+    metal_cache.page[metal_cache_slot(address)]=entry;
+    metal_cache.recent[metal_cache.next++%METAL_CACHE_RECENT]=entry;
+}
+#endif
+
+// Return a borrowed descriptor for the lifetime of this runtime. Only a
+// physically contiguous range can be bound through one Metal window.
+// Check misses under the remove/protect lock; cached translations use its
+// even generation and are invalidated by every table mutation.
+int runtime_memory_metal_window(uintptr_t address, uint64_t size,
+                                uint64_t *physical, uint64_t *capacity) {
+    if (!address || !size || size>UINTPTR_MAX-address) return -1;
+#if defined(__APPLE__)
+    int cache_enabled=!(__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_ACQUIRE)&1);
+    if (cache_enabled) {
+        int cached=metal_cache_get(address,size,physical,capacity);
+        if (cached>=0) return cached;
+    }
+#endif
+    read_lock();
+    int fd=-1;
+    uint64_t start=0;
+    uintptr_t end=address+size;
+    size_t i=vma_index(address);
+#if defined(__APPLE__)
+    size_t first=i;
+    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_RELAXED);
+#endif
+    for (uintptr_t at=address;at<end;++i) {
+        if (i>=vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED ||
+            !(host_prot(vmas[i].prot)&PROT_READ)) break;
+        uint64_t part=vmas[i].phys+(at-vmas[i].start);
+        if (at==address) start=part;
+        if (part!=start+(at-address)) break;
+        at=vmas[i].end;
+        if (at>=end && start<=POOL_SIZE+FLEX_SPAN && size<=POOL_SIZE+FLEX_SPAN-start) {
+            *physical=start;
+            *capacity=POOL_SIZE+FLEX_SPAN;
+            fd=pool_fd;
+#if defined(__APPLE__)
+            if (fd>=0 && cache_enabled) {
+                MetalTranslation entry={address,end,start,*capacity,fd};
+                /* A single readable VMA can be reused beyond this request.
+                 * A cross-VMA request caches only the span actually checked. */
+                Vma *v=&vmas[first];
+                if (i==first && v->phys<=*capacity) {
+                    uint64_t available=*capacity-v->phys;
+                    uintptr_t hi=available<v->end-v->start ? v->start+available : v->end;
+                    if (hi>=end) entry=(MetalTranslation){v->start,hi,v->phys,*capacity,fd};
+                }
+                metal_cache_put(generation,entry,address);
+            }
+#endif
+        }
+    }
+    read_unlock();
+    return fd;
+}
+
+#if defined(__APPLE__)
+// Pin only the VM table while copying. Never retain a guest pointer
+// across a remap. The odd generation covers a reentrant exclusive owner.
+static inline uint64_t metal_read_generation(void) {
+    return (__atomic_load_n(&runtime_disabled_optimizations,__ATOMIC_ACQUIRE)&1)
+        ? UINT64_MAX : __atomic_load_n(&table_generation,__ATOMIC_RELAXED);
+}
+
+static inline int metal_readable_locked(uintptr_t address,uint64_t size,uint64_t generation) {
+    if (metal_cache_find(address,size,generation)) return 1;
+    size_t i=vma_index(address);
+    if (i>=vma_count) return 0;
+    Vma *v=&vmas[i];
+    if (address<v->start || v->kind==KIND_RESERVED || address+size>v->end ||
+        !(host_prot(v->prot)&PROT_READ)) return 0;
+    uint64_t capacity=POOL_SIZE+FLEX_SPAN;
+    if (!(generation&1) && pool_fd>=0 && v->phys<=capacity && v->end-v->start<=capacity-v->phys) {
+        MetalTranslation t={v->start,v->end,v->phys,capacity,pool_fd};
+        metal_cache_put(generation,t,address);
+    }
+    return 1;
+}
+
+static inline int metal_snapshot_locked(uintptr_t address,void *out,uint64_t size,uint64_t generation) {
+    if (metal_readable_locked(address,size,generation)) {
+        memcpy(out,(const void *)address,size);
+    } else {
+        // Reject holes before writing. Preserve zero-fill on protected spans.
+        if (!covered(address,address+size,0)) return 0;
+        read_backing_locked(address,out,size);
+    }
+    return 1;
+}
+
+int runtime_memory_metal_snapshot(uintptr_t address,void *out,uint64_t size) {
+    if (!address || !out || !size || size>UINTPTR_MAX-address) return 0;
+    read_lock();
+    int valid=metal_snapshot_locked(address,out,size,metal_read_generation());
+    read_unlock();
+    return valid;
+}
+
+#include "../packaging/ios/DualColorLayout.h"
+// Verify each dual-color or material band against its physical source under the VM
+// lock. Unrelated map edits between rows do not invalidate this image.
+bool g3ReadMappedBand(uintptr_t address,uint64_t physical,void *out,size_t bytes) {
+    if (!address || !out || !bytes || bytes>UINTPTR_MAX-address || bytes>UINT64_MAX-physical) return false;
+    read_lock();
+    bool ok=true;
+    size_t i=vma_index(address);
+    for (uintptr_t at=address;at<address+bytes;i++) {
+        if (i>=vma_count || at<vmas[i].start || vmas[i].kind==KIND_RESERVED ||
+            !(host_prot(vmas[i].prot)&PROT_READ) || at-vmas[i].start>UINT64_MAX-vmas[i].phys ||
+            vmas[i].phys+(at-vmas[i].start)!=physical+(at-address)) {
+            ok=false;
+            break;
+        }
+        at=vmas[i].end;
+    }
+    if (ok) memcpy(out,(const void *)address,bytes);
+    read_unlock();
+    return ok;
+}
+
+// Check both samples and all padding under one mapping lock. Compare each
+// block to the first pixel as well as checking uniformity within the block.
+static bool dual_pixel_locked(uintptr_t address,size_t bytes,G3DualPixel *result) {
+    uint32_t words[1024];
+    const uint64_t generation=metal_read_generation();
+    uint32_t pixel=0;
+    for (size_t offset=0;offset<bytes;) {
+        size_t length=bytes-offset;
+        if (length>sizeof(words)) length=sizeof(words);
+        if (!metal_snapshot_locked(address+offset,words,length,generation)) return false;
+        if (!offset) pixel=words[0];
+        if (pixel!=words[0] || memcmp(words,words+1,length-sizeof(pixel))) {
+            *result=(G3DualPixel){0,false};
+            return true;
+        }
+        offset+=length;
+    }
+    *result=(G3DualPixel){pixel,true};
+    return true;
+}
+
+bool g3ReadDualPixel(uintptr_t address,size_t bytes,G3DualPixel *result) {
+    if (!address || !result || !bytes || bytes%8 || bytes>64u*1024*1024 || bytes>UINTPTR_MAX-address) return false;
+    read_lock();
+    bool ok=dual_pixel_locked(address,bytes,result);
+    read_unlock();
+    return ok;
+}
+
+// A stage's descriptors and attributes share one mapping generation. Keep
+// reads in compiler order and never touch gaps, even within a single VMA.
+unsigned runtime_memory_metal_stage(const G3StageRead *reads,unsigned count) {
+    if (!reads || !count || count>G3StageReadLimit) return 0;
+    read_lock();
+    uint64_t generation=metal_read_generation();
+    unsigned i=0;
+    for (;i<count;++i) {
+        const G3StageRead *r=reads+i;
+        if (!r->address || !r->out || !r->bytes || r->bytes>G3StageReadBytes ||
+            r->bytes>UINTPTR_MAX-r->address ||
+            !metal_snapshot_locked(r->address,r->out,r->bytes,generation)) break;
+    }
+    read_unlock();
+    return i;
+}
+
+/* Repeated Metal constant buffers usually match. Only equality matters:
+ * reduce four vectors to one mismatch test per 64 bytes, with no reads
+ * past either end of an unaligned guest span. */
+static inline int metal_bytes_equal(const uint8_t *a,const uint8_t *b,size_t bytes) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    while (bytes>=64) {
+        uint8x16_t d0=veorq_u8(vld1q_u8(a),vld1q_u8(b));
+        uint8x16_t d1=veorq_u8(vld1q_u8(a+16),vld1q_u8(b+16));
+        uint8x16_t d2=veorq_u8(vld1q_u8(a+32),vld1q_u8(b+32));
+        uint8x16_t d3=veorq_u8(vld1q_u8(a+48),vld1q_u8(b+48));
+        if (vmaxvq_u8(vorrq_u8(vorrq_u8(d0,d1),vorrq_u8(d2,d3)))) return 0;
+        a+=64; b+=64; bytes-=64;
+    }
+#endif
+    return !bytes || memcmp(a,b,bytes)==0;
+}
+
+/* A uniform 32-bit image is identical under every pixel permutation. Check
+ * the entire padded allocation, including any partial edge tiles. A physical
+ * result requests the stronger proof needed to publish an unchanged write. */
+int runtime_memory_uniform32(uintptr_t address,size_t bytes,uint32_t *pixel,uint64_t *physical) {
+    if (!address || !pixel || !bytes || ((address|bytes)&3) || bytes>UINTPTR_MAX-address) return 0;
+#if G3_PLAY_ASPECT
+    if (atomic_load_explicit(&g3TraceActive,memory_order_relaxed)) return 0;
+#endif
+    read_lock();
+    size_t i=vma_index(address);
+    const int access=PROT_READ | (physical ? PROT_WRITE : 0);
+    const uint8_t *p=(const uint8_t *)address;
+    int ok=i<vma_count && vmas[i].start<=address && vmas[i].end>=address+bytes &&
+           vmas[i].kind!=KIND_RESERVED && (host_prot(vmas[i].prot)&access)==access &&
+           metal_bytes_equal(p,p+4,bytes-4);
+    if (ok) {
+        memcpy(pixel,p,4);
+        if (physical) *physical=vmas[i].phys+(address-vmas[i].start);
+    }
+    read_unlock();
+    return ok;
+}
+
+/* Match only a known-readable guest range while its mapping is pinned. Unlike
+ * snapshot, do not compare zero-filled protected pages: a miss simply makes
+ * the caller take the existing snapshot path. expected is caller-owned memory
+ * and must remain readable for the duration of the comparison. */
+int runtime_memory_metal_matches(uintptr_t address,const void *expected,uint64_t size) {
+    if (!address || !expected || !size || size>UINTPTR_MAX-address ||
+        size>UINTPTR_MAX-(uintptr_t)expected) return 0;
+    read_lock();
+    int match=metal_readable_locked(address,size,metal_read_generation()) &&
+        metal_bytes_equal((const uint8_t *)address,expected,(size_t)size);
+    read_unlock();
+    return match;
+}
+
+#endif
+
+uint64_t runtime_memory_metal_generation(void) {
+    return __atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+}
+#endif
+
+/* Per-thread cache of recently found regions for the GPU's per-draw queries:
+ * entries hold for as long as the table generation they were read at. */
+typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
+static __thread CachedRegion region_cache[8];
+static __thread unsigned region_cache_next;
+static const CachedRegion *cached_region(uintptr_t address) {
+    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    if (generation & 1) return NULL;
+    for (unsigned i=0;i<8;++i) {
+        const CachedRegion *c=&region_cache[i];
+        if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
+    }
+    return NULL;
+}
+/* Called under the read lock after a lookup of address. */
+static void cache_region(size_t i) {
+    uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+    if (i==vma_count || (generation & 1)) return;
+    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
+}
+/* Mapped length from address, up to size, across adjacent mappings. */
+uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
+    read_lock();
+    { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
+    uint64_t length=0;
+    for (size_t i=vma_index(address); i<vma_count && length<size; ++i) {
+        if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
+        length=vmas[i].end-address;
+    }
+    read_unlock();
+    return length<size ? length : size;
+}
+/* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
+int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    if (c) { *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1; }
+    read_lock();
+    size_t i=vma_index(address);
+    int found=i<vma_count;
+    if (found && vmas[i].start<=address) {
+        cache_region(i);
+        *start=vmas[i].start; *end=vmas[i].end; *mapped=vmas[i].kind!=KIND_RESERVED;
+    } else if (found) {
+        *start=i ? vmas[i-1].end : 0; *end=vmas[i].start; *mapped=0;
+    }
+    read_unlock();
+    return found;
+}
+/* GPU page tracking: restrict host access, never beyond the guest's own protection. */
+void runtime_memory_gpu_protect(uintptr_t address, uint64_t size, int read, int write) {
+    read_lock();
+    for (size_t i=vma_index(address); i<vma_count && vmas[i].start<address+size; ++i) {
+        if (vmas[i].kind==KIND_RESERVED) continue;
+        uintptr_t a=vmas[i].start>address ? vmas[i].start : address;
+        uintptr_t b=vmas[i].end<address+size ? vmas[i].end : address+size;
+        int guest=host_prot(vmas[i].prot);
+        int want=(read ? PROT_READ : 0)|(write ? PROT_WRITE|PROT_READ : 0)|(guest & PROT_EXEC);
+        host_protect(a,b-a,guest & want);
+    }
+    read_unlock();
+}
+/* Host view of a guest range, for the GPU backend: the range must be mapped. */
+int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
+    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return 1;
+    read_lock();
+    int result=covered(address,address+size,0);
+    read_unlock();
+    return result;
+}
+void runtime_memory_report(void) {
+    printf("Runtime: direct memory allocations=%zu, maps=%zu, live=%" PRIu64 ", budget=%" PRIu64 "\n",
+           allocations, maps, live_bytes, POOL_SIZE);
+    printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
+           flexible_maps, flexible_bytes, protects, queries, vma_count);
+    printf("Runtime: fixed maps over mapped memory=%zu\n", fixed_replaced);
+}
+
+
+#if G3_AIR_WIDE_REGISTRATION
+#include "../packaging/ios/AirWideRegistration.h"
+bool g3AirWideInspect(const uintptr_t addresses[3],uint64_t span) {
+    G3AirWideSpan s[3]={0};
+    bool ok=false;
+    if(!addresses || !span) return false;
+    read_lock();
+    for(unsigned k=0;k<3;++k) {
+        const uintptr_t p=addresses[k];
+        size_t i=vma_index(p);
+        if(i==vma_count || vmas[i].kind!=KIND_DIRECT || p<vmas[i].start || p>=vmas[i].end ||
+            p-vmas[i].start>UINT64_MAX-vmas[i].phys) goto done;
+        uint64_t phys=vmas[i].phys+p-vmas[i].start;
+        unsigned j=0;
+        for(;j<LIMIT;++j) if(blocks[j].used &&
+            g3AirWideWithin(blocks[j].start,blocks[j].size,phys,span)) break;
+        if(j==LIMIT) goto done;
+        s[k]=(G3AirWideSpan){p,vmas[i].start,vmas[i].end,phys,blocks[j].start,blocks[j].size};
+    }
+    ok=g3AirWideSpans(s,span,POOL_SIZE);
+done:
+    read_unlock();
+    return ok;
+}
+#endif
+
+#if G3_PLAY_ASPECT || G3_AIR_NATIVE_DUAL_PADDED_PROOF
+#include "../packaging/ios/AirNativeDualPadded.h"
+// Both color attachments and the multisample source have the same padded
+// geometry. Validate their ownership under the same lock as the readback.
+bool g3PlayDualLease(uintptr_t cb0,uintptr_t cb1,uintptr_t src,size_t sourceBytes,G3DualPixel *result) {
+    if (!sourceBytes || sourceBytes%8) return false;
+    const uintptr_t bases[]={cb0,cb1,src};
+    const uint64_t spans[]={sourceBytes/2,sourceBytes/2,sourceBytes};
+    uint64_t physical[3];
+    bool ok=false;
+    read_lock();
+    const uint64_t gen=__atomic_load_n(&table_generation,__ATOMIC_RELAXED);
+    if (!gen || (gen&1)) goto done;
+    for (unsigned k=0;k<3;++k) {
+        const uintptr_t at=bases[k];
+        const size_t i=vma_index(at);
+        if (!at || i==vma_count || vmas[i].kind!=KIND_DIRECT || at<vmas[i].start ||
+            at>=vmas[i].end || vmas[i].end-at<spans[k] ||
+            at-vmas[i].start>UINT64_MAX-vmas[i].phys ||
+            !(host_prot(vmas[i].prot)&(k==2 ? PROT_READ : PROT_WRITE))) goto done;
+        physical[k]=vmas[i].phys+at-vmas[i].start;
+        if (physical[k]>UINT64_MAX-spans[k]) goto done;
+        unsigned owners=0;
+        for (unsigned j=0;j<LIMIT;++j) {
+            const Block b=blocks[j];
+            if (b.used && b.type==3 && physical[k]>=b.start &&
+                physical[k]-b.start<b.size && spans[k]<=b.size-(physical[k]-b.start)) ++owners;
+        }
+        if (owners!=1) goto done;
+        for (unsigned j=0;j<k;++j)
+            if (physical[k]<physical[j]+spans[j] && physical[j]<physical[k]+spans[k]) goto done;
+    }
+    ok=!result || dual_pixel_locked(src,sourceBytes,result);
+done:
+    read_unlock();
+    return ok;
+}
+#endif
+
+#if G3_AIR_NATIVE_STOCK_FLOW
+#include "../packaging/ios/AirNativeDualAudit.h"
+uint64_t g3AirNativeDualMappings(uintptr_t cb0,uintptr_t cb1,uintptr_t source,G3AirNativeDualVM out[3]) {
+    const uintptr_t bases[]={cb0,cb1,source};
+    read_lock();
+    const uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_RELAXED);
+    for (unsigned k=0;k<3;++k) {
+        out[k]=(G3AirNativeDualVM){0};
+        const uintptr_t p=bases[k];
+        const size_t i=vma_index(p);
+        if (!p || i==vma_count || vmas[i].kind==KIND_RESERVED || p<vmas[i].start ||
+            p>=vmas[i].end || p-vmas[i].start>UINT64_MAX-vmas[i].phys) continue;
+        const Vma v=vmas[i];
+        const uint64_t phys=v.phys+p-v.start;
+        out[k].kind=v.kind==KIND_DIRECT ? 1 : v.kind==KIND_FLEXIBLE ? 2 : 3;
+        out[k].protect=(unsigned)v.prot&0x77u;
+        out[k].vm_bytes=v.end-p;
+        if(v.kind==KIND_DIRECT) for(unsigned j=0;j<LIMIT;++j) {
+            const Block b=blocks[j];
+            if(!b.used || phys<b.start || phys-b.start>=b.size)continue;
+            ++out[k].owners;
+            out[k].owner_type=(unsigned)b.type;
+            out[k].owner_bytes=b.size-(phys-b.start);
+        }
+    }
+    read_unlock();
+    return generation;
+}
+#endif
+
+#if G3_AIR_WIDE_NEXT_BOUNDARY || G3_AIR_WIDE_1680_AFTER_RECT || G3_AIR_NATIVE_43_AFTER_RECT
+#include "../packaging/ios/AirWideEopAudit.h"
+/* No mutation: a writable, non-overlapping VMA is not by itself a proven
+ * label allocation. Physical overlap matters even when guest VAs differ. */
+static G3AirLabelProof observeLabel(uintptr_t label,const uintptr_t slots[3],uint64_t span,
+    uint64_t epoch,G3AirLabelOwner *owner) {
+    if(owner)*owner=(G3AirLabelOwner){0};
+    if(!slots || !label || (label&7) || label>UINTPTR_MAX-4 || !epoch || (epoch&1))return G3AirLabelUnknown;
+    G3AirLabelProof result=G3AirLabelAbsent;
+    read_lock();
+    if(__atomic_load_n(&table_generation,__ATOMIC_RELAXED)!=epoch){result=G3AirLabelStale;goto done;}
+    const size_t i=vma_index(label);
+    if(i==vma_count || vmas[i].kind==KIND_RESERVED || label<vmas[i].start ||
+       label>=vmas[i].end || vmas[i].end-label<4 || label-vmas[i].start>UINT64_MAX-vmas[i].phys)goto done;
+    if(!(host_prot(vmas[i].prot)&PROT_WRITE)){result=G3AirLabelReadOnly;goto done;}
+    const uint64_t lo=vmas[i].phys+label-vmas[i].start;
+    if(lo>UINT64_MAX-4)goto done;
+    for(unsigned k=0;k<3;k++) {
+        const uintptr_t va=slots[k];
+        const size_t j=vma_index(va);
+        if(j==vma_count || vmas[j].kind!=KIND_DIRECT || va<vmas[j].start ||
+           va>=vmas[j].end || vmas[j].end-va<span || va-vmas[j].start>UINT64_MAX-vmas[j].phys)goto done;
+        const uint64_t at=vmas[j].phys+va-vmas[j].start;
+        if(at>UINT64_MAX-span)goto done;
+        if(lo<at+span && at<lo+4){result=G3AirLabelScanoutOverlap;goto done;}
+    }
+    if(owner) {
+        owner->mapping=vmas[i].kind==KIND_DIRECT ? 1 : vmas[i].kind==KIND_FLEXIBLE ? 2 : 0;
+        owner->protection=(unsigned)vmas[i].prot&0x77u;
+        if(owner->mapping==1)
+            for(unsigned j=0;j<LIMIT;j++)
+                g3AirObserveOwner(owner,blocks[j].used,lo,blocks[j].start,blocks[j].size,(unsigned)blocks[j].type);
+    }
+    result=G3AirLabelMappedUnproven;
+done:
+    read_unlock();
+    return result;
+}
+#if G3_AIR_WIDE_NEXT_BOUNDARY
+G3AirLabelProof g3AirEopLabelProof(uintptr_t label,const uintptr_t slots[3],uint64_t epoch,G3AirLabelOwner *owner) {
+    return observeLabel(label,slots,5111808,epoch,owner);
+}
+#endif
+#if G3_AIR_WIDE_1680_AFTER_RECT || G3_AIR_NATIVE_43_AFTER_RECT
+G3AirLabelProof g3AirNativeLabelProof(uintptr_t label,const uintptr_t slots[3],uint64_t epoch,G3AirLabelOwner *owner) {
+#if G3_AIR_NATIVE_43_AFTER_RECT
+    const uint64_t span=4915200;
+#else
+    const uint64_t span=5505024;
+#endif
+    return observeLabel(label,slots,span,epoch,owner);
+}
+#endif
+#endif
