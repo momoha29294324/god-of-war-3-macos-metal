@@ -191,6 +191,8 @@ def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_option
         sources = play_cheats.bind_sources(sources, destination / "cheats")
         sources = play_effects.bind_sources(sources, destination / "effects")
         sources = play_texture_trace.bind_sources(sources, destination / "texture-trace")
+        import grade_table
+        sources = grade_table.bind_sources(sources, destination / "grade")
 
     if mac_clock:
         import mac_play_timing

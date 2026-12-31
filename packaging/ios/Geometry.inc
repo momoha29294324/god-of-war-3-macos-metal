@@ -367,7 +367,14 @@ typedef enum { G3GradeOff, G3GradeCandidate, G3GradeMapped, G3GradeCopy, G3Grade
     unsigned glyphAlias=UINT_MAX;
     bool glyphAliasAmbiguous=false;
 #endif
+#if G3_PLAY_ASPECT
+    NSUInteger imageBindingBase=stage->base+stage->buffers;
+#endif
     for (NSUInteger k=bindings->firstConstant;k<count;k=ops[k].nextConstant) {
+#if G3_PLAY_ASPECT
+        // Each uniform alias occupies a separate SPIR-V descriptor binding.
+        if (stageMask==MTLRenderStageFragment && layout==G3_AUX_SCENE) ++imageBindingBase;
+#endif
         const G3BindingOp *op=ops+k;
         unsigned i=op->number-stage->base;
         if (i>=stage->buffers) return g3BindError(stage,__LINE__,i);
@@ -493,7 +500,7 @@ typedef enum { G3GradeOff, G3GradeCandidate, G3GradeMapped, G3GradeCopy, G3Grade
                         // The translated integer-fetch remap only covers 2D.
                         args.guest.logicalSceneSize=args.guest.sceneSize;
                     } else if (texture.textureType==MTLTextureType2D) {
-                        NSUInteger binding=stage->base+stage->buffers+index;
+                        NSUInteger binding=imageBindingBase+index;
                         if (binding>=128) return g3BindError(stage,__LINE__,index);
                         args.guest.logicalImageSizes[binding]=w|(h<<16);
                     }
@@ -1702,7 +1709,9 @@ static bool g3LiveRead(void *ctx,uint64_t address,void *out,uint64_t length) {
             base && !c[0xc] && draw->format==0x28828 && g3Matches(base,draw->width,draw->height))
             overlay=g3PlayApplyOverlay(draw->vs,draw->ps,(G3PlayExtent){draw->width,draw->height},_picture,
                                        data.contents,vp);
-        if (!ib.contents && draw->index_count==3 && maxIndex==2 && i==1 &&
+        // The bloom filters divide guest pixel UVs by the logical input size.
+        BOOL bloomPixelUV=!livePS && (uint32_t)draw->vs==0x9987a1e7u && fragment.images==1;
+        if (!bloomPixelUV && !ib.contents && draw->index_count==3 && maxIndex==2 && i==1 &&
             type==MTLVertexFormatFloat2 && base && fragment.images) {
             G3PlayExtent logical=g3LogicalSize(base);
             G3PlayExtent size={(unsigned)base.width,(unsigned)base.height};
