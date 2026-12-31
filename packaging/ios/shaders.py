@@ -38,7 +38,14 @@ def entry_point(data):
 
 def final_msl(source: bytes) -> bytes:
     """Same offline strict arithmetic pass on both SDKs; retain fma and its call sites."""
-    return source.replace(b"[[clang::optnone]] ", b"")
+    source = source.replace(b"[[clang::optnone]] ", b"")
+    # The desktop cache holds one variant for passes that write depth and one,
+    # with early tests, for passes that do not. Their numbering follows discovery
+    # order and this renderer always takes the first. Early tests would store the
+    # depth of discarded texels (solid foliage cards), so let Metal choose.
+    if b"discard_fragment" in source:
+        source = source.replace(b"[[ early_fragment_tests ]] ", b"")
+    return source
 
 
 def cross_args(original, name, stage):

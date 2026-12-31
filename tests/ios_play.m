@@ -1187,6 +1187,11 @@ int main(int argc, const char **argv) {
         if (interactive) {
             airGaiaTiming("window_dispatch");
             int result=runWindow(screen,pins,argv);
+#if G3_TRAIN_AOT
+            // Same reason as below: _Exit bypasses LLVM's atexit hook.
+            extern int __llvm_profile_write_file(void);
+            if (__llvm_profile_write_file()) fprintf(stderr,"Could not write guest AOT counters\n");
+#endif
             if (getenv("G3_LIVE_PSO_TRACE")) [screen waitForTestPipelineArchive];
             fflush(NULL);
             _Exit(result);
