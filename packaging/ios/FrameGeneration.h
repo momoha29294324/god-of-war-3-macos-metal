@@ -58,6 +58,10 @@ enum { G3FGSlots=3 };
 @implementation G3FGPresent
 @end
 
+#if TARGET_OS_OSX
+// Test host only: save one generated picture and the two real ones around it.
+extern void g3_host_generated(id<MTLTexture> generated,id<MTLTexture> next) __attribute__((weak_import));
+#endif
 typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3FGPresent *);
 @interface G3FrameGeneration : NSObject<CAMetalDisplayLinkDelegate> {
 @public
@@ -311,6 +315,9 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
             else [self ready];
         });
     };
+#if TARGET_OS_OSX
+    if (!original && g3_host_generated) g3_host_generated(job->slot->generated,job->slot->original);
+#endif
     if (!submit(original ? job->slot->original : job->slot->generated,drawable.texture,drawable,p)) return -1;
     ++_inFlight;
     if (original) {

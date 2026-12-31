@@ -420,6 +420,27 @@ static id<MTLTexture> pictureOutput(id<MTLTexture> source) {
     return result;
 }
 #endif
+#if G3_PLAY_ASPECT
+static BOOL savePicture(id<MTLTexture> image,NSString *path) {
+    NSUInteger w=image.width,h=image.height;
+    NSMutableData *pixels=[NSMutableData dataWithLength:w*h*4];
+    if (![readbackScreen readTexture:image region:MTLRegionMake2D(0,0,w,h) bytes:pixels.mutableBytes row:4*w]) return NO;
+    NSBitmapImageRep *rgb=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8
+        samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w*3 bitsPerPixel:24];
+    const uint8_t *src=pixels.bytes;
+    uint8_t *dst=rgb.bitmapData;
+    for (NSUInteger k=0;k<w*h;k++) for (unsigned c=0;c<3;c++) dst[k*3+c]=src[k*4+2-c];
+    return [[rgb representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+}
+// "snapgen" saves the next generated picture and the real one that follows it.
+void g3_host_generated(id<MTLTexture> generated,id<MTLTexture> next) {
+    static unsigned count;
+    if (!benchmark || unlink("snapgen")) return;
+    ++count;
+    savePicture(generated,[NSString stringWithFormat:@"gen-%02u-generee.png",count]);
+    savePicture(next,[NSString stringWithFormat:@"gen-%02u-vraie.png",count]);
+}
+#endif
 static void snapshot(id<MTLTexture> image) {
 #if G3_PLAY_ASPECT
     // Prefer the scene-sized picture that the window really shows.
