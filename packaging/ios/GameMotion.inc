@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // The game already draws a velocity plane for its motion blur. Remember that
 // pass and its camera, then build full-size motion and depth for MetalFX.
-- (void)noteGameMotion:(const G3Draw *)draw velocity:(id<MTLTexture>)velocity depth:(id<MTLTexture>)depth {
+- (void)noteGameMotion:(const G3Draw *)draw velocity:(id<MTLTexture>)velocity surface:(id<MTLTexture>)half depth:(id<MTLTexture>)depth {
     memcpy(_motionConstants,draw->depth_params,sizeof(_motionConstants));
     _motionVelocity=velocity;
     _motionDepth=depth;
+    _motionHalf=half;
     _motionFrame=_sceneFrame;
 }
 
@@ -17,7 +18,7 @@ static simd_float3 g3Unproject(const float *c,float x,float y,float z) {
 
 - (BOOL)encodeGameMotion:(G3TemporalSource *)scene size:(G3PlayExtent)size error:(NSError **)error {
     id<MTLTexture> velocity=_motionVelocity,z=_motionDepth;
-    if (_motionFrame!=_sceneFrame || !velocity || !z || velocity.sampleCount!=1 || z.sampleCount!=1) return YES;
+    if (_motionFrame!=_sceneFrame || !velocity || !z || !_motionHalf || _motionHalf.sampleCount!=1 || velocity.sampleCount!=1 || z.sampleCount!=1) return YES;
     const float *c=_motionConstants;
     simd_float3 top=simd_normalize(g3Unproject(c,0,1,.9f)-g3Unproject(c,0,1,.1f));
     simd_float3 low=simd_normalize(g3Unproject(c,0,-1,.9f)-g3Unproject(c,0,-1,.1f));
@@ -43,12 +44,12 @@ static simd_float3 g3Unproject(const float *c,float x,float y,float z) {
     if (!_motionOut[index] || !_depthOut[index] || !_motionBuffer[index].contents || !pipeline || ![_replay begin:error]) return NO;
     memcpy(_motionBuffer[index].contents,c,sizeof(_motionConstants));
     MTL4ArgumentTableDescriptor *layout=[MTL4ArgumentTableDescriptor new];
-    layout.maxTextureBindCount=4;
+    layout.maxTextureBindCount=5;
     layout.maxBufferBindCount=1;
     id<MTL4ArgumentTable> args=[_device newArgumentTableWithDescriptor:layout error:error];
     if (!args) return NO;
-    NSArray<id<MTLTexture>> *textures=@[z,velocity,_motionOut[index],_depthOut[index]];
-    for (unsigned i=0;i<4;++i) {
+    NSArray<id<MTLTexture>> *textures=@[z,velocity,_motionOut[index],_depthOut[index],_motionHalf];
+    for (unsigned i=0;i<5;++i) {
         [args setTexture:textures[i].gpuResourceID atIndex:i];
         [_replay.residency addAllocation:textures[i].parentTexture ?: textures[i]];
     }

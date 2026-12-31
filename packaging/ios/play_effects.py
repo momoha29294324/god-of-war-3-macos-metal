@@ -32,7 +32,13 @@ GATES = {
          "G3SSAO", "20be87"),
     ),
 }
-UNQUALIFIED_01623 = ("G3Bloom", "G3MotionBlur", "G3SSAO")
+# These CUSA01623 bodies differ from the pinned ones elsewhere. Their guard,
+# its only target and the shared epilogue were reviewed on their own.
+DIGESTS_01623 = {
+    "G3Bloom": "be88397c3149b442429642a6d880fb80f35a8eb37f6b46f6f8067ea30ac0d103",
+    "G3MotionBlur": "60149592ae919b78c15b09bab66d7ef45d1358f024336abd9eaba644e3771e02",
+    "G3SSAO": "a1f58eaf62c550a9a8ce929d2ee8dacd76310c9d88f9e797d3933606a8276e75",
+}
 
 
 def qualified_body(source, entry, digest, effect):
@@ -75,9 +81,8 @@ def bind_exposure(source):
 
 
 def bind_gate(source, entry, digest, effect, target):
-    if effect in UNQUALIFIED_01623 and f"void f_{moved(entry, SHIFTS[1])}(BbCpu *c) {{" in source:
-        # This CUSA01623 body differs from the pinned one: the effect stays on.
-        return source
+    if effect in DIGESTS_01623 and f"void f_{moved(entry, SHIFTS[1])}(BbCpu *c) {{" in source:
+        digest = DIGESTS_01623[effect]
     start, end, body, shift = qualified_body(source, entry, digest, effect)
     label = f"L_{moved(target, shift)}"
     if body.count(label + ":") != 1:

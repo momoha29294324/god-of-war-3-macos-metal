@@ -86,7 +86,7 @@ static inline float2 cameraMotion(constant float4 *m,float4 world,float2 clip) {
     float3 to=m[0].xyw*world.x+(m[1].xyw*world.y+(m[2].xyw*world.z+m[3].xyw*world.w));
     return to.z>0.f ? to.xy/to.z-clip : float2(0);
 }
-template<typename D> static inline void gameMotion(D depth,texture2d<float,access::read> velocity,
+template<typename D> static inline void gameMotion(D depth,texture2d<float,access::read> velocity,depth2d<float,access::read> half_,
         texture2d<float,access::write> motionOut,texture2d<float,access::write> depthOut,
         constant GameMotion &m,uint2 p) {
     float2 size(motionOut.get_width(),motionOut.get_height());
@@ -99,25 +99,34 @@ template<typename D> static inline void gameMotion(D depth,texture2d<float,acces
     float2 v=cameraMotion(m.c+5,world,clip);
     float speed=length(v);
     float2 expected=speed>1e-4f ? v*(min(1.f,speed*10.f)/speed) : float2(0);
-    uint2 q=min(uint2(uv*float2(velocity.get_width(),velocity.get_height())),
-                uint2(velocity.get_width(),velocity.get_height())-1);
-    float2 stored=velocity.read(q).bg*2.f-1.f;
+    // Take the half-size sample that lies on this pixel's surface, so that an
+    // object's motion does not spill over the background around its outline.
+    int2 count(velocity.get_width(),velocity.get_height()),corner=int2(floor(uv*float2(count)-.5f));
+    int2 best(0);
+    float gap=INFINITY;
+    for (int k=0;k<4;++k) {
+        int2 at=clamp(corner+int2(k&1,k>>1),int2(0),count-1);
+        float d=abs(half_.read(uint2(at))-z);
+        if (d<gap) { gap=d; best=at; }
+    }
+    bool surface=gap<.08f*(1.0004f-z);
+    float2 stored=velocity.read(uint2(best)).bg*2.f-1.f;
     // Drawn objects store the opposite direction (previous to current). The
     // game's blur is symmetric and never notices. Drawn scenery that agrees
     // with the camera keeps the precise value too.
-    if (min(distance(stored,expected),distance(-stored,expected))>.03f)
+    if (surface && min(distance(stored,expected),distance(-stored,expected))>.03f)
         v=stored*-max(.1f,length(stored)>.98f ? speed : 0.f);
     motionOut.write(float4(v*float2(.5f,-.5f)*size,0,0),p);
     depthOut.write(float4(z,0,0,1),p);
 }
 kernel void g3_game_motion_depth(depth2d<float,access::read> depth [[texture(0)]],
         texture2d<float,access::read> velocity [[texture(1)]],texture2d<float,access::write> motionOut [[texture(2)]],
-        texture2d<float,access::write> depthOut [[texture(3)]],constant GameMotion &m [[buffer(0)]],
-        uint2 p [[thread_position_in_grid]]) { gameMotion(depth,velocity,motionOut,depthOut,m,p); }
+        texture2d<float,access::write> depthOut [[texture(3)]],depth2d<float,access::read> half_ [[texture(4)]],constant GameMotion &m [[buffer(0)]],
+        uint2 p [[thread_position_in_grid]]) { gameMotion(depth,velocity,half_,motionOut,depthOut,m,p); }
 kernel void g3_game_motion_color(texture2d<float,access::read> depth [[texture(0)]],
         texture2d<float,access::read> velocity [[texture(1)]],texture2d<float,access::write> motionOut [[texture(2)]],
-        texture2d<float,access::write> depthOut [[texture(3)]],constant GameMotion &m [[buffer(0)]],
-        uint2 p [[thread_position_in_grid]]) { gameMotion(depth,velocity,motionOut,depthOut,m,p); }
+        texture2d<float,access::write> depthOut [[texture(3)]],depth2d<float,access::read> half_ [[texture(4)]],constant GameMotion &m [[buffer(0)]],
+        uint2 p [[thread_position_in_grid]]) { gameMotion(depth,velocity,half_,motionOut,depthOut,m,p); }
 
 // The HUD is already part of both pictures. Pixels that did not change while
 // the scene behind them moves stay where they are, in front of everything.

@@ -462,7 +462,7 @@ static NSData *g3TransferOffsets(G3TransferMap *cache,unsigned mode,unsigned w,u
     uint64_t _motionFrame;
     unsigned _motionNext;
     BOOL _motionLogged;
-    id<MTLTexture> _motionVelocity, _motionDepth, _motionOut[G3MotionRing], _depthOut[G3MotionRing];
+    id<MTLTexture> _motionVelocity, _motionDepth, _motionHalf, _motionOut[G3MotionRing], _depthOut[G3MotionRing];
     id<MTLBuffer> _motionBuffer[G3MotionRing];
     id<MTLComputePipelineState> _gameMotionDepth, _gameMotionColor, _motionPin;
 #endif
@@ -3063,7 +3063,7 @@ static bool g3AirUiTraceDraw(const G3Draw *d,const char *path,unsigned slot,
 #if G3_PLAY_ASPECT
     if (self.frameGeneration && _gameMotionDepth) {
         const G3PostCoverage kind=g3PostCoverage(draw);
-        if (kind==G3MotionColor && image) [self noteGameMotion:draw velocity:target depth:image];
+        if (kind==G3MotionColor && image && z) [self noteGameMotion:draw velocity:target surface:z depth:image];
         else if (kind==G3DepthColor) {
             // linear = -w/((2z-1)-z'), so near and far follow from both terms.
             float k[4];
