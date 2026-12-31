@@ -75,3 +75,67 @@ kernel void g3_temporal_vectors(texture2d<float> field [[texture(0)]],
     }
     motion.write(float4(v,0,0),p);
 }
+
+// Per-pixel motion for the frame interpolator, in pixels, pointing at the
+// previous picture. The game's half-size velocity plane stores
+// 0.5*direction*min(1,10*speed)+0.5 in B (X) and G (Y), in clip units.
+// Rebuild the camera part from depth without that limit and 8-bit steps, and
+// keep the stored value only where a moving object differs from the camera.
+struct GameMotion { float4 c[9]; };
+static inline float2 cameraMotion(constant float4 *m,float4 world,float2 clip) {
+    float3 to=m[0].xyw*world.x+(m[1].xyw*world.y+(m[2].xyw*world.z+m[3].xyw*world.w));
+    return to.z>0.f ? to.xy/to.z-clip : float2(0);
+}
+template<typename D> static inline void gameMotion(D depth,texture2d<float,access::read> velocity,
+        texture2d<float,access::write> motionOut,texture2d<float,access::write> depthOut,
+        constant GameMotion &m,uint2 p) {
+    float2 size(motionOut.get_width(),motionOut.get_height());
+    float2 uv=(float2(p)+.5f)/size;
+    float z=float4(depth.read(min(uint2(uv*float2(depth.get_width(),depth.get_height())),
+                                  uint2(depth.get_width(),depth.get_height())-1))).x;
+    float2 clip(2.f*uv.x-1.f,1.f-2.f*uv.y);
+    float4 world=m.c[1]*clip.x+(m.c[2]*clip.y+(m.c[3]*(2.f*z-1.f)+m.c[4]));
+    world*=1.f/world.w;
+    float2 v=cameraMotion(m.c+5,world,clip);
+    float speed=length(v);
+    float2 expected=speed>1e-4f ? v*(min(1.f,speed*10.f)/speed) : float2(0);
+    uint2 q=min(uint2(uv*float2(velocity.get_width(),velocity.get_height())),
+                uint2(velocity.get_width(),velocity.get_height())-1);
+    float2 stored=velocity.read(q).bg*2.f-1.f;
+    // Drawn objects store the opposite direction (previous to current). The
+    // game's blur is symmetric and never notices. Drawn scenery that agrees
+    // with the camera keeps the precise value too.
+    if (min(distance(stored,expected),distance(-stored,expected))>.03f)
+        v=stored*-max(.1f,length(stored)>.98f ? speed : 0.f);
+    motionOut.write(float4(v*float2(.5f,-.5f)*size,0,0),p);
+    depthOut.write(float4(z,0,0,1),p);
+}
+kernel void g3_game_motion_depth(depth2d<float,access::read> depth [[texture(0)]],
+        texture2d<float,access::read> velocity [[texture(1)]],texture2d<float,access::write> motionOut [[texture(2)]],
+        texture2d<float,access::write> depthOut [[texture(3)]],constant GameMotion &m [[buffer(0)]],
+        uint2 p [[thread_position_in_grid]]) { gameMotion(depth,velocity,motionOut,depthOut,m,p); }
+kernel void g3_game_motion_color(texture2d<float,access::read> depth [[texture(0)]],
+        texture2d<float,access::read> velocity [[texture(1)]],texture2d<float,access::write> motionOut [[texture(2)]],
+        texture2d<float,access::write> depthOut [[texture(3)]],constant GameMotion &m [[buffer(0)]],
+        uint2 p [[thread_position_in_grid]]) { gameMotion(depth,velocity,motionOut,depthOut,m,p); }
+
+// The HUD is already part of both pictures. Pixels that did not change while
+// the scene behind them moves stay where they are, in front of everything.
+kernel void g3_motion_pin(texture2d<float,access::read> now [[texture(0)]],texture2d<float,access::read> before [[texture(1)]],
+        texture2d<float,access::read> motionIn [[texture(2)]],texture2d<float,access::read> depthIn [[texture(3)]],
+        texture2d<float,access::write> motionOut [[texture(4)]],texture2d<float,access::write> depthOut [[texture(5)]],
+        uint2 p [[thread_position_in_grid]]) {
+    float2 v=motionIn.read(p).xy;
+    float z=depthIn.read(p).x;
+    if (dot(v,v)>1.f) {
+        uint2 last(now.get_width()-1,now.get_height()-1);
+        bool same=true;
+        for (int y=-1;y<=1 && same;++y) for (int x=-1;x<=1;++x) {
+            uint2 q=uint2(clamp(int2(p)+int2(x,y),int2(0),int2(last)));
+            if (any(abs(now.read(q).rgb-before.read(q).rgb)>1.5f/255.f)) { same=false; break; }
+        }
+        if (same) { v=0; z=0; }
+    }
+    motionOut.write(float4(v,0,0),p);
+    depthOut.write(float4(z,0,0,1),p);
+}

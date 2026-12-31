@@ -190,6 +190,10 @@ static OSStatus enqueuePCM(G3AudioDevice *device,Slot *slot) {
     device->count=0;
     for(unsigned i=0;i<count;i++) {
         AudioQueueBufferRef buffer=device->pending[i]->buffer;
+        // GOW3_AUDIO=none: same timing, silent samples whatever the queue volume.
+        static int mute=-1;
+        if(mute<0) { const char *mode=getenv("GOW3_AUDIO"); mute=mode && !strcmp(mode,"none"); }
+        if(mute) memset(buffer->mAudioData,0,buffer->mAudioDataByteSize);
         int bytes=(int)buffer->mAudioDataByteSize;
         atomic_fetch_add(&device->queued,bytes);
         OSStatus status=AudioQueueEnqueueBuffer(device->queue,buffer,0,NULL);

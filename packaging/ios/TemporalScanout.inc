@@ -32,7 +32,15 @@
     if (!_temporalActive) {
         // Without a temporal scaler the display can still use every pixel of a
         // scene larger than the registered surface (see encodeDirect).
-        if (g3DirectScene(color,logical)) {
+        if (self.frameGeneration && _gameMotionDepth) {
+            BOOL fresh=_motionFrame==_sceneFrame;
+            if (old && old->frame==_sceneFrame && (old->motion || !fresh)) return YES;
+            G3TemporalSource *direct=[G3TemporalSource new];
+            direct->color=color!=logical ? color : nil;
+            direct->frame=_sceneFrame;
+            if (fresh && ![self encodeGameMotion:direct size:(G3PlayExtent){(unsigned)color.width,(unsigned)color.height} error:error]) return NO;
+            writes.temporal=direct;
+        } else if (g3DirectScene(color,logical)) {
             if (old && old->color==color && !old->depth) return YES;
             G3TemporalSource *direct=[G3TemporalSource new];
             direct->color=color;
@@ -116,6 +124,7 @@
     G3PlayExtent output=g3UnpackScene(atomic_load(&_outputPixels));
     G3UpscalePlan plan=g3UpscalePlan(self.upscaleMode,color.width,color.height,output.width,output.height);
     G3PlayExtent size=plan.temporal;
+    picture->scene=scene && scene->motion ? scene : nil;
     if (!size.width) {
         [_temporal detachTextures];
         _temporal=nil;

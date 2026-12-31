@@ -433,10 +433,29 @@ static BOOL savePicture(id<MTLTexture> image,NSString *path) {
     return [[rgb representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
 }
 // "snapgen" saves the next generated picture and the real one that follows it.
-void g3_host_generated(id<MTLTexture> generated,id<MTLTexture> next) {
+static void saveRaw(id<MTLTexture> image,unsigned texel,NSString *path) {
+    NSMutableData *raw=[NSMutableData dataWithLength:image.width*image.height*texel];
+    if (raw.length && [readbackScreen readTexture:image region:MTLRegionMake2D(0,0,image.width,image.height) bytes:raw.mutableBytes row:image.width*texel])
+        [raw writeToFile:path atomically:YES];
+}
+// "snapseq" keeps five pictures in a row with their motion.
+void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,uint64_t ticket,uint64_t frame) {
+    static unsigned left,run;
+    if (!benchmark) return;
+    if (!left && !unlink("snapseq")) { left=5; ++run; }
+    if (!left) return;
+    --left;
+    NSString *name=[NSString stringWithFormat:@"seq-%02u-%u-t%llu-f%llu",run,5-left,ticket,frame];
+    saveRaw(picture,4,[name stringByAppendingString:@".bgra"]);
+    if (motion) saveRaw(motion,4,[name stringByAppendingString:@".rg16f"]);
+}
+void g3_host_generated(id<MTLTexture> generated,id<MTLTexture> next,id<MTLTexture> before,id<MTLTexture> motion,id<MTLTexture> depth) {
     static unsigned count;
     if (!benchmark || unlink("snapgen")) return;
     ++count;
+    if (motion) saveRaw(motion,4,[NSString stringWithFormat:@"gen-%02u-mouvement.rg16f",count]);
+    if (depth) saveRaw(depth,4,[NSString stringWithFormat:@"gen-%02u-profondeur.r32f",count]);
+    if (before) savePicture(before,[NSString stringWithFormat:@"gen-%02u-avant.png",count]);
     savePicture(generated,[NSString stringWithFormat:@"gen-%02u-generee.png",count]);
     savePicture(next,[NSString stringWithFormat:@"gen-%02u-vraie.png",count]);
 }

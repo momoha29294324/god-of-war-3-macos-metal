@@ -113,6 +113,7 @@
         if (_fgCadence.stable<8 || time-_fgCadence.stable_since<.5) return NO;
         G3FrameGeneration *session=[G3FrameGeneration new];
         session->layer=layer; session->generation=scene; session->screenRate=screenRate;
+        session->pin=_motionPin;
         session->width=width; session->height=height; session->spatial=spatial; session->temporal=enhanced;
 #if TARGET_OS_OSX
         session->screen=view.window.screen;
@@ -151,7 +152,7 @@
         // Creation can overlap new VideoOut copies. A later notification
         // will capture the new ticket, never label it with an earlier time.
         if (picture==_displayRing->picture &&
-            ![_fg capture:_displayRing picture:picture time:time interpolate:_fgCadence.mode==3]) {
+            ![_fg capture:_displayRing picture:picture time:time interpolate:_fgCadence.mode==3 && (!_motionPin || _displayRing->g_pring[picture%3].scene)]) {
 #if TARGET_OS_IOS
             if (g3_mobile_state().generation!=scene) return YES;
 #endif

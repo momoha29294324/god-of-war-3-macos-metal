@@ -99,8 +99,9 @@ G3PlayQuality g3ActiveQuality;
 
 @class G3FGPresent;
 #if G3_PLAY_ASPECT
-#import "FrameGeneration.h"
 #import "TemporalOutput.h"
+#import "FrameGeneration.h"
+#import <simd/simd.h>
 #endif
 
 extern int runtime_memory_is_mapped(uintptr_t address,uint64_t size);
@@ -456,6 +457,14 @@ static NSData *g3TransferOffsets(G3TransferMap *cache,unsigned mode,unsigned w,u
     G3PresentRing *_displayRing;
 #if G3_PLAY_ASPECT
     G3Picture _direct[3]; // scene-sized copies, one per ring slot
+    enum { G3MotionRing=6 };
+    float _motionConstants[36], _motionNear, _motionFar;
+    uint64_t _motionFrame;
+    unsigned _motionNext;
+    BOOL _motionLogged;
+    id<MTLTexture> _motionVelocity, _motionDepth, _motionOut[G3MotionRing], _depthOut[G3MotionRing];
+    id<MTLBuffer> _motionBuffer[G3MotionRing];
+    id<MTLComputePipelineState> _gameMotionDepth, _gameMotionColor, _motionPin;
 #endif
     id<MTLTexture> _images[2];
     id<MTLSamplerState> _sampler, _pointSampler;
@@ -1090,6 +1099,7 @@ static BOOL encodeVideoOutBlank(id<MTL4CommandBuffer> commands,id<MTLTexture> ou
 static _Atomic unsigned airUiScanoutTraceBudget;
 #endif
 #if G3_PLAY_ASPECT
+#include "GameMotion.inc"
 #include "TemporalScanout.inc"
 #endif
 - (G3FlipResult)scanout:(int)index deadline:(uint64_t)deadline error:(NSError **)error {
@@ -3050,6 +3060,19 @@ static bool g3AirUiTraceDraw(const G3Draw *d,const char *path,unsigned slot,
     }
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     BOOL motionPrefix=NO;
+#if G3_PLAY_ASPECT
+    if (self.frameGeneration && _gameMotionDepth) {
+        const G3PostCoverage kind=g3PostCoverage(draw);
+        if (kind==G3MotionColor && image) [self noteGameMotion:draw velocity:target depth:image];
+        else if (kind==G3DepthColor) {
+            // linear = -w/((2z-1)-z'), so near and far follow from both terms.
+            float k[4];
+            memcpy(k,draw->depth_params,sizeof(k));
+            _motionNear=k[3]/(k[2]+1);
+            _motionFar=k[3]/(k[2]-1);
+        }
+    }
+#endif
     if (_commonColorLoad && pass.colorAttachments[0].loadAction==MTLLoadActionLoad &&
 #if G3_AIR_WIDE_FIRST_RECT || G3_AIR_WIDE_1680_FIRST_DRAW || G3_AIR_NATIVE_43_FIRST_DRAW
         !_airWideStrictLoad &&
@@ -4332,6 +4355,20 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
     compute.computeFunctionDescriptor=function(depthLibrary,_singleSample ? @"g3_depth_only_single" : @"g3_depth_only_msaa");
     _resolveDepthOnly=[compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:error];
     if (!_resolveDepthOnly) return NO;
+#if TARGET_OS_OSX && G3_PLAY_ASPECT
+    // G3_FRAMEGEN_MODE=flow keeps the older block matcher.
+    const char *mode=getenv("G3_FRAMEGEN_MODE");
+    if (self.frameGeneration && !(mode && !strcmp(mode,"flow")) && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:_device]) {
+        NSArray *names=@[@"g3_game_motion_depth",@"g3_game_motion_color",@"g3_motion_pin"];
+        id<MTLComputePipelineState> made[3];
+        for (unsigned i=0;i<3;++i) {
+            compute.computeFunctionDescriptor=function(depthLibrary,names[i]);
+            made[i]=[compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:error];
+            if (!made[i]) return NO;
+        }
+        _gameMotionDepth=made[0]; _gameMotionColor=made[1]; _motionPin=made[2];
+    }
+#endif
     if (g3RenderSwitch("G3_EXPOSURE_TAIL",true)) {
         compute.computeFunctionDescriptor=function(depthLibrary,@"g3_exposure_tail");
         _exposureTail=[compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:error];

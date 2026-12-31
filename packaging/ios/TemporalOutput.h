@@ -13,6 +13,10 @@
     uint64_t frame, projection;
     float jitterX,jitterY;
     BOOL reversed;
+    // Set only for the frame interpolator, from the game's own velocity pass.
+    id<MTLTexture> motion, motionDepth;
+    float nearPlane, farPlane, fov;
+    BOOL cut;
 }
 @end
 @implementation G3TemporalSource

@@ -66,6 +66,7 @@ typedef struct {
     // The logical copy remains intact for screenshots, guest reads and tests.
     id<MTLTexture> enhanced;
     BOOL spatialAfterTemporal;
+    id scene; // G3TemporalSource with motion, for the frame interpolator
     id<MTLBuffer> backing;
     id<MTL4CommandBuffer> cb;
     id<MTL4CommandAllocator> allocator;
