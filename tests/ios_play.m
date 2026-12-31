@@ -963,8 +963,12 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
 #endif
         [view setNeedsDisplay:YES];
     };
+    // Open on the desktop in use. A window on another one counts as hidden.
+    host.window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace|NSWindowCollectionBehaviorFullScreenPrimary;
     [host.window center];
     if (benchmark) {
+        // A covered window stops frame generation and falsifies a measurement.
+        host.window.level=NSFloatingWindowLevel;
         [host.window orderFront:nil];
         NSNumber *screenID=host.window.screen.deviceDescription[@"NSScreenNumber"];
         CGDisplayModeRef mode=screenID ? CGDisplayCopyDisplayMode(screenID.unsignedIntValue) : NULL;

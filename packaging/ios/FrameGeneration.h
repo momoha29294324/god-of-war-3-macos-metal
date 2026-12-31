@@ -103,6 +103,10 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     double _heldTarget, _heldDeadline;
     double _lastUpdate, _lastCapture; // main thread
     unsigned _generated, _originals, _late, _shown, _generatedShown;
+    // A busy GPU can finish every midpoint just after its refresh. Hold the
+    // originals back by whole refreshes (two at most) until pairs fit again.
+    double _lag, _flowTime;
+    unsigned _lateRun, _flowSamples;
 }
 
 - (BOOL)stopped { return atomic_load(&_stopped); }
@@ -251,6 +255,8 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
             self->flowCompleted(feedback);
         dispatch_async(self->_worker, ^{
             job->processing=NO;
+            self->_flowTime+=CACurrentMediaTime()-job->time;
+            ++self->_flowSamples;
             if (error) [self fail:error.description];
             else [self ready];
         });
@@ -309,8 +315,11 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     ++_inFlight;
     if (original) {
         if (++_originals%120==0)
-            g3RenderLog("framegen original_submits=%u generated_submits=%u generated_shown=%u total_shown=%u late=%u",
-                        _originals,_generated,_generatedShown,_shown,_late);
+        {
+            g3RenderLog("framegen original_submits=%u generated_submits=%u generated_shown=%u total_shown=%u late=%u ready_ms=%.1f lag_ms=%.1f",
+                        _originals,_generated,_generatedShown,_shown,_late,_flowSamples ? _flowTime*1e3/_flowSamples : 0,_lag*1e3);
+            _flowTime=0; _flowSamples=0;
+        }
     } else ++_generated;
     return 1;
 }
@@ -370,7 +379,7 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     if (atomic_load(&_stopped) || !drawable || !isfinite(target) || !(CACurrentMediaTime()<deadline)) return;
     G3FGJob *job=_jobs.firstObject;
     double original=target,mid=INFINITY,refresh=1./_hz;
-    if (!job || (job->interpolate && !(_lastOriginal && CACurrentMediaTime()-job->time>=job->interval))) {
+    if (!job || (job->interpolate && !(_lastOriginal && CACurrentMediaTime()-job->time>=job->interval+_lag))) {
         if (!_lastOriginal) {
             if (!job) return;
             if (!_firstOriginal) _firstOriginal=target+_interval/2;
@@ -383,6 +392,8 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     BOOL pair=[self canPair:job ? job->ticket : _lastTicket+1] && (!job || job->generated);
     int frame=fg_frame_for_update(target,refresh,original,mid,1,pair);
     if (frame==FG_TICK_ORIGINAL && job && _inFlight<G3FGSlots) {
+        // Missed: finished too late for its refresh, or still on the GPU.
+        const BOOL missed=job->interpolate && _onscreen && [self canPair:job->ticket] && (job->generated || job->processing);
         if (job->generated) ++_late;
         job->generated=NO;
         int sent=[self present:job original:YES drawable:drawable at:0 deadline:deadline];
@@ -391,6 +402,13 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
         if (sent) {
             _lastOriginal=fabs(target-original)<=refresh/2+1e-9 ? original : target;
             _lastTicket=job->ticket;
+            _lateRun=missed ? _lateRun+1 : 0;
+            if (_lateRun>=4 && _lag<1.5*refresh) {
+                _lateRun=0;
+                _lag+=refresh;
+                _lastOriginal+=refresh;
+                g3RenderLog("framegen lag=%.1f ms ready=%.1f ms",_lag*1e3,_flowSamples ? _flowTime*1e3/_flowSamples : 0);
+            }
         }
     } else if (frame==FG_TICK_GENERATED && update==atomic_load(&_update)) {
         _held=drawable; _heldTarget=target; _heldDeadline=deadline; _heldUpdate=update;

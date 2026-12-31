@@ -68,6 +68,7 @@
     int screenRate=fg_screen_rate(hz);
     if (!self.frameGeneration || !_displayRing || !active || !self.showVideo || !view.window || !screenRate ||
         view.drawableSize.width<1 || view.drawableSize.height<1) {
+        if (_fg) g3RenderLog("framegen stopped: inactive visible=%d window=%d rate=%d",(int)active,view.window!=nil,screenRate);
         [self stopFrameGeneration];
         return NO;
     }
@@ -94,6 +95,8 @@
     unsigned cap=MIN(self.mobilePresentationFPSCap,gow3_ios_video_rate());
     if (_fg && (_fg->layer!=layer || _fg->generation!=scene || _fg->screenRate!=screenRate ||
                 _fg->temporal!=enhanced || _fg->spatial!=spatial || _fg->width!=width || _fg->height!=height || _fg->sourceRate!=cap)) {
+        g3RenderLog("framegen stopped: scaled=%d->%d spatial=%d->%d size=%lux%lu->%lux%lu source=%u->%u",_fg->temporal,enhanced,
+            _fg->spatial,spatial,(unsigned long)_fg->width,(unsigned long)_fg->height,(unsigned long)width,(unsigned long)height,_fg->sourceRate,cap);
         [self stopFrameGeneration];
         return YES;
     }
@@ -101,7 +104,11 @@
     _fgPicture=picture;
     fg_observe(&_fgCadence,time,screenRate,cap);
     if (!_fg) {
-        if (_fgCadence.mode!=3) { _fgCadence.stable=0; return NO; }
+        if (_fgCadence.mode!=3) {
+            static uint64_t waits;
+            if (++waits%120==1) g3RenderLog("framegen waiting: mode=%d fps=%.1f target=%d samples=%d",_fgCadence.mode,_fgCadence.fps,_fgCadence.target,_fgCadence.samples);
+            _fgCadence.stable=0; return NO;
+        }
         if (!_fgCadence.stable++) { _fgCadence.stable_since=time; return NO; }
         if (_fgCadence.stable<8 || time-_fgCadence.stable_since<.5) return NO;
         G3FrameGeneration *session=[G3FrameGeneration new];
