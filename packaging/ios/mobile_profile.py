@@ -20,9 +20,11 @@ def prepare(root, resources=None, *, scan=False):
     manifest = json.loads((resources / "build-manifest.json").read_text())
     recipe = manifest["preparation_recipe"]
     verified = validate_dump(resources, game)
-    executable = SUPPORTED["regional_executables"]["CUSA01740"]
-    if verified["title_id"] != "CUSA01740" or verified["files"]["eboot.bin"] != executable:
-        raise ValueError("The mobile build needs CUSA01740")
+    # CUSA01623 : version principale ; CUSA01740 : version régionale.
+    title = verified["title_id"]
+    executable = {SUPPORTED["title_id"]: SUPPORTED["files"]["eboot.bin"], **SUPPORTED["regional_executables"]}.get(title)
+    if verified["files"]["eboot.bin"] != executable:
+        raise ValueError("The mobile build needs CUSA01623 or CUSA01740")
     base = root / "GOW3-Data/Prepared" / recipe / executable[:16] / "Base"
     selection = plan("720", "native", "60", live=False)
     output = work / "profiles" / recipe / selection["profile"]
@@ -56,7 +58,7 @@ def prepare(root, resources=None, *, scan=False):
     if dmem != 7104 or metadata["input"] != [1280, 720] or metadata["engine"] != 60:
         raise ValueError("Unexpected 720p guest memory or timing requirements")
     shutil.copyfile(base / "content.bin", output / "content.bin")
-    metadata.update(title_id="CUSA01740", dmem_mb=dmem, preparation_recipe=recipe)
+    metadata.update(title_id=title, dmem_mb=dmem, preparation_recipe=recipe)
     (output / "profile.json").write_text(json.dumps(metadata, indent=2))
     inputs = ["profile.json", "boot-linked.bin", "content.bin", "patches.bin", "analysis.json",
               "aot/functions.tsv", "aot-patches.json", "native-inputs.json"]

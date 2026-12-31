@@ -1046,8 +1046,10 @@ int gow3_ios_boot(const char *bundle, const char *app0, const char *user, G3Disp
         snprintf(patches,sizeof(patches),"%s/patches.bin",bundle)>=PATH_MAX ||
         snprintf(content,sizeof(content),"%s/content.bin",bundle)>=PATH_MAX)
         gow3_ios_stop("Guest data path too long");
-    if (runtime_file_attach_romfs(app0)) gow3_ios_stop("Unable to mount romfs.img");
-    runtime_file_configure(app0,user);
+    /* Mac local : G3_GAME_DIR lit le dossier du jeu directement, sans image de 48 Go. */
+    const char *folder=getenv("G3_GAME_DIR");
+    if (!folder && runtime_file_attach_romfs(app0)) gow3_ios_stop("Unable to mount romfs.img");
+    runtime_file_configure(folder ?: app0,user);
 #if TARGET_OS_IOS
     g3_mobile_log("guest-romfs-ready");
 #endif
@@ -1056,7 +1058,7 @@ int gow3_ios_boot(const char *bundle, const char *app0, const char *user, G3Disp
     if (fd<0 || runtime_file_pread(fd,prefix,sizeof(prefix),0)!=sizeof(prefix))
         gow3_ios_stop("Unable to read SHELL.WAD through /app0");
     runtime_file_close(fd);
-    runtime_savedata_configure("CUSA01740");
+    runtime_savedata_configure(getenv("G3_TITLE_ID") ?: "CUSA01740");
     char *args[]={"gow3-ios",boot,"--cpu-only","--timeout","0",
                   "--content-profile",content,"--patches",patches,
                   "--user",(char *)user,NULL};

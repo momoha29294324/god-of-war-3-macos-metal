@@ -389,7 +389,8 @@ NSDictionary *G3ReadVolumesWithBundle(NSURL *game, NSURL *graphics, NSDictionary
     }
     NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:meta options:0 error:nil];
     if (![manifest[@"metal"] isEqual:@"4.0"] || ![manifest[@"minimum_os"] isEqual:@"26.0"] ||
-        ![manifest[@"target"] isEqual:@"iphoneos"] || ![manifest[@"title"] isEqual:@"CUSA01740"] ||
+        ![@[@"iphoneos",@"macosx"] containsObject:manifest[@"target"] ?: @""] ||
+        ![@[@"CUSA01740",@"CUSA01623"] containsObject:manifest[@"title"] ?: @""] ||
         ![manifest[@"programs"] isKindOfClass:NSArray.class] || ![manifest[@"programs"] count]) {
         *problem = @"请选择适用于 iOS 26 的 Metal 4 镜像";
         return nil;

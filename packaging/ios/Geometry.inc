@@ -1558,7 +1558,10 @@ static bool g3LiveRead(void *ctx,uint64_t address,void *out,uint64_t length) {
     // coverage proofs and texture tracer consume separate CPU ranges.
     BOOL mesh=ib.contents && (!color || _meshColor) && depth && !stencilOnly && !second && !preserveSecond &&
         !liveVS && !livePS && !feedback && slot==16 && vertex.attributeCount>=3 &&
-        !_textureUsageTrace && !_textureCapture;
+#if G3_PLAY_ASPECT
+        !_textureCapture &&
+#endif
+        !_textureUsageTrace;
     unsigned meshMask=0;
     uint64_t streamAddress[12];
     G3Range interleaved={0};

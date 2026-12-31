@@ -98,7 +98,7 @@ def shader_pins(touchnx, profile, shaders):
             digest.update(chunk)
         pins[key] = digest.digest()
     meta = json.loads(b"".join(graphics["graphics/guest.json"].chunks()))
-    if (meta["target"] != "iphoneos" or meta["title"] != "CUSA01740" or not meta["programs"]
+    if (meta["target"] not in ("iphoneos", "macosx") or meta["title"] not in ("CUSA01740", "CUSA01623") or not meta["programs"]
             or meta.get("metal") != "4.0" or meta.get("minimum_os") != "26.0" or meta["deferred"]
             or meta["display_sha256"] != pins["display"].hex()
             or meta["sha256"] != pins["library"].hex()):

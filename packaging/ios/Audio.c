@@ -380,6 +380,8 @@ static OSStatus resetQueue(G3Audio *audio, uint64_t generation, uint64_t epoch) 
     atomic_store_explicit(&device->gapLastReturn,0,memory_order_relaxed);
     OSStatus status=AudioQueueNewOutput(&audio->pcm,returned,device,NULL,NULL,0,&device->queue);
     if(status) { pthread_mutex_unlock(&device->lifetime); return status; }
+    { const char *audio=getenv("GOW3_AUDIO"); // GOW3_AUDIO=none : meme cadence, volume a zero
+      if(audio && !strcmp(audio,"none")) AudioQueueSetParameter(device->queue,kAudioQueueParam_Volume,0); }
     for (int i=0;i<SLOTS;++i) {
         Slot *slot=&device->slots[i];
         status=AudioQueueAllocateBuffer(device->queue,audio->bufferBytes,&slot->buffer);

@@ -157,7 +157,7 @@ def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_option
     if (train_aot or profile is not None) and not (play and play_options and mac_clock and level == "3"):
         raise ValueError("AOT profiles require the shared adaptive Play translation at -O3")
 
-    if play:
+    if play and json.loads((src.parent/"profile.json").read_text() if (src.parent/"profile.json").is_file() else '{"title_id":"CUSA01740"}')["title_id"] == "CUSA01740":
         options = destination / "options" / SUBTITLE_UNIT
         options.parent.mkdir(exist_ok=True)
         options.write_text(enable_default_subtitles((src / SUBTITLE_UNIT).read_text()))

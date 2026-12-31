@@ -765,7 +765,9 @@ void g3_host_frame(id<MTLTexture> image,int rendered) {
         }
     } else if (duration && !--duration) g3_set_pad(0,128,128,128,128);
     uint64_t changedBefore=changed;
-    if (benchmark) compareOutput(image,rendered);
+    // G3_NO_COMPARE=1 : garde le pilotage par script sans relire ni comparer chaque image.
+    static int noCompare=-1; if (noCompare<0) noCompare=getenv("G3_NO_COMPARE")!=NULL;
+    if (benchmark && !noCompare) compareOutput(image,rendered);
     uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (benchmark) {
         if (precedingOutput) {

@@ -14,7 +14,7 @@ import shader_catalog
 def checked_files(game, cache, work):
     out = work / "shaders"
     manifest = json.loads((out / "guest.json").read_text())
-    if (manifest["target"] != "iphoneos" or manifest["title"] != "CUSA01740"
+    if (manifest["target"] not in ("iphoneos", "macosx") or manifest["title"] not in ("CUSA01740", "CUSA01623")
             or manifest.get("minimum_os") != "26.0" or manifest.get("metal") != "4.0"
             or manifest["deferred"] or not manifest["programs"]
             or hashlib.sha256((out / "display.metallib").read_bytes()).hexdigest() != manifest["display_sha256"]

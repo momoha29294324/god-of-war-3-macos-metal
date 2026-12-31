@@ -14,6 +14,10 @@ ROWS={
            "patches.bin":"ed2ac3d9904f8d8b71ac63d568c0fb1775f77976cc80de773798a9dfd5fd1a16","content.bin":COMMON},
 }
 MANIFEST={"schema":2,"profiles":ROWS}
+# CUSA01623 : meme preparation 1280x720-60, appliquee a l'executable principal.
+ROWS_01623={"play":{**ROWS["play"],"boot-linked.bin":"b1ed3b9da32d6df60926820f270792d549efa46da14ae5cc7b684ac982c9e283",
+           "patches.bin":"d7e0cc7a06951116aee64f611348bd3d211c45095d6dd5ce9cee8694e9b505c7","content.bin":"60fafb7ce3c56e0d209ad77657f42ace2c2159e06521ae23aa35cfff2de4fb3d"}}
+MANIFEST_01623={"schema":2,"profiles":ROWS_01623}
 
 
 @dataclass(frozen=True)
@@ -38,7 +42,9 @@ def game_versions():
     # of render size. The archive identifies its revision by the same seal.
     from aot import SUPPORTED
     return (GameVersion("CUSA01740", "01.00", SUPPORTED["regional_executables"]["CUSA01740"],
-                        MANIFEST, 0x3cc880),)
+                        MANIFEST, 0x3cc880),
+            # Adresse des semantiques inconnue ici : seul le catalogue WAD hors ligne s'en sert.
+            GameVersion("CUSA01623", "01.00", SUPPORTED["files"]["eboot.bin"], MANIFEST_01623, 0))
 
 
 def version_for_manifest(manifest):

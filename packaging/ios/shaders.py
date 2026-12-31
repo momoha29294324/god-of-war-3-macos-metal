@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -124,7 +125,7 @@ def compile_library(cache, work, jobs, sdk="iphoneos"):
         subprocess.run([metal, *flags, ds, "-o", display_air], cwd=out, check=True)
         subprocess.run([linker, display_air, "-o", display], cwd=out, check=True)
         publish_receipt(display_stamp, display_key, (display_air, display))
-    metadata = dict(target=sdk, minimum_os="26.0", metal="4.0", title="CUSA01740", programs=compiled,
+    metadata = dict(target=sdk, minimum_os="26.0", metal="4.0", title=os.environ.get("G3_TITLE_ID", "CUSA01740"), programs=compiled,
                     display_sha256=hashlib.sha256(display.read_bytes()).hexdigest(),
                     deferred=[r["source"] for r in skipped])
     members = [(n, json.loads((out/(n+".key")).read_text())["key"], out/(n+".air"))
