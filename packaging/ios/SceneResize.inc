@@ -25,6 +25,10 @@
     return sceneLimit(atomic_load(&_requestedScene));
 }
 
+- (id<MTLTexture>)displayedPicture {
+    @synchronized(_displayRing) { return _displayRing.current; }
+}
+
 - (G3PlayExtent)currentSceneSize {
     return g3UnpackScene(atomic_load(&_publishedScene));
 }

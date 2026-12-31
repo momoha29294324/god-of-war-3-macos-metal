@@ -22,8 +22,8 @@ class MacPlayTiming(unittest.TestCase):
             subprocess.run([binary], check=True)
 
     def test_only_bind_the_reviewed_guest_function(self):
-        body = "\n" + timing.LABEL + "\n    use_step();"
-        source = timing.ENTRY + body + "\n}\n"
+        body = f"\nL_{timing.LABEL}:\n    use_step();"
+        source = f"void f_{timing.ENTRY}(BbCpu *c) {{" + body + "\n}\n"
         with self.assertRaises(ValueError):
             timing.bind_clock(source)
         with patch.object(timing, "BODY_SHA256", hashlib.sha256(body.encode()).hexdigest()):

@@ -13,6 +13,7 @@
 #if G3_PLAY_ASPECT
 @property(nonatomic) G3PlayQuality playQuality;
 @property(atomic) G3UpscaleMode upscaleMode;
+@property(nonatomic,readonly) id<MTLTexture> displayedPicture;
 @property(atomic) G3DisplaySettings displaySettings;
 @property(atomic) CGSize playViewport;
 - (BOOL)prepareTemporalForOutput:(CGSize)pixels error:(NSError **)error;

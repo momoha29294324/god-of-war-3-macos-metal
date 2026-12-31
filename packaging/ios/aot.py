@@ -89,7 +89,7 @@ def adaptive_sources(boot, base, recompiler, work):
 
     start = time.monotonic()
     files = (base/"aot/functions.tsv", base/"aot/offsets.txt", recompiler,
-             HERE/"PlayAspect.def", Path(play_aspect.__file__), Path(isa_rewrite.__file__),
+             HERE/"PlayAspect.def", HERE/"guest_version.py", Path(play_aspect.__file__), Path(isa_rewrite.__file__),
              Path(aot_vector_cache.__file__), Path(__file__))
 
     def inputs():
@@ -157,7 +157,8 @@ def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_option
     if (train_aot or profile is not None) and not (play and play_options and mac_clock and level == "3"):
         raise ValueError("AOT profiles require the shared adaptive Play translation at -O3")
 
-    if play and json.loads((src.parent/"profile.json").read_text() if (src.parent/"profile.json").is_file() else '{"title_id":"CUSA01740"}')["title_id"] == "CUSA01740":
+    # The initializer address is pinned for CUSA01740. CUSA01623 keeps the game's default.
+    if play and "L_f1d00: " in (src / SUBTITLE_UNIT).read_text():
         options = destination / "options" / SUBTITLE_UNIT
         options.parent.mkdir(exist_ok=True)
         options.write_text(enable_default_subtitles((src / SUBTITLE_UNIT).read_text()))

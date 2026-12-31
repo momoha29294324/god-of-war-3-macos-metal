@@ -454,6 +454,9 @@ static NSData *g3TransferOffsets(G3TransferMap *cache,unsigned mode,unsigned w,u
     NSMutableDictionary<NSNumber *,id<MTLTexture>> *_resolved;
     id<MTLTexture> _video;
     G3PresentRing *_displayRing;
+#if G3_PLAY_ASPECT
+    G3Picture _direct[3]; // scene-sized copies, one per ring slot
+#endif
     id<MTLTexture> _images[2];
     id<MTLSamplerState> _sampler, _pointSampler;
     id<MTLComputePipelineState> _resolve, _resolveDepthOnly;
@@ -1235,7 +1238,7 @@ static _Atomic unsigned airUiScanoutTraceBudget;
             // The physical color and depth are game queue writes. Wait on
             // this slot's display readers before replacing its enhanced image.
             [_displayRing waitForReaders:picture on:_queue];
-            pins=[pins arrayByAddingObjectsFromArray:@[scene,sceneView,_temporal,picture->enhanced]];
+            pins=[pins arrayByAddingObjectsFromArray:@[scene,sceneView,_temporal ?: (id)scene,picture->enhanced]];
             if (![self submit:commands retaining:pins error:error]) return G3_FLIP_FAILED;
         } else
 #endif

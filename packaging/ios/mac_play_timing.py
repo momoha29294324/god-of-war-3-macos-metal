@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bind the adaptive Mac Play clock in the private CUSA01740 AOT unit."""
-import hashlib
+from guest_version import find, moved
 
 UNIT = "recomp_0000f.c"
 # Pin the whole translated function, including the cached register, clock
 # source, mode checks and the order of the four time-channel multipliers.
 BODY_SHA256 = "9b308704c5a968c709ae0ab5671cca55af3c20f45cdf8fefec1dfbca3ddb0821"
-ENTRY = "void f_1ef8b0(BbCpu *c) {"
-LABEL = "L_1efc54:"
+ENTRY = "1ef8b0"
+LABEL = "1efc54"
 # At this join the original scalar has been stored, but the game hasn't
 # scaled its four channels yet. Keep fixed, averaged and loading steps intact.
 STEP = """
@@ -24,12 +24,10 @@ STEP = """
 
 
 def bind_clock(source):
-    if source.count(ENTRY) != 1:
-        raise ValueError("Missing or duplicate Mac timing entry")
-    start = source.index(ENTRY) + len(ENTRY)
-    end = source.index("\n}", start)
+    start, end, shift = find(source, ENTRY, BODY_SHA256, "Mac timing", inner=True)
+    label = f"L_{moved(LABEL, shift)}:"
     body = source[start:end]
-    if hashlib.sha256(body.encode()).hexdigest() != BODY_SHA256 or body.count(LABEL) != 1:
+    if body.count(label) != 1:
         raise ValueError("Unqualified Mac timing translation")
     declaration = "#include <stdint.h>\nextern float g3MacStep(float,uint64_t,int);\n"
-    return declaration + source[:start] + body.replace(LABEL, LABEL + STEP) + source[end:]
+    return declaration + source[:start] + body.replace(label, label + STEP) + source[end:]

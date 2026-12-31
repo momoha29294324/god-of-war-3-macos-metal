@@ -18,6 +18,11 @@
 @implementation G3TemporalSource
 @end
 
+static inline BOOL g3DirectScene(id<MTLTexture> scene,id<MTLTexture> logical) {
+    return scene && scene!=logical && scene.sampleCount==1 && scene.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB &&
+        scene.width>logical.width && scene.height>logical.height;
+}
+
 static inline float g3Halton(uint64_t index,unsigned base) {
     float value=0,weight=1;
     for (;index;index/=base) { weight/=base; value+=weight*(index%base); }

@@ -93,7 +93,9 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
 #if G3_PLAY_ASPECT
 - (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)device {
     if (!(self=[super initWithFrame:frame device:device])) return nil;
-    _outputHeight=G3OutputDefaultHeight;
+    // G3_OUTPUT_HEIGHT: 720, 900, 1080 or 0 for every pixel of the window.
+    const char *height=getenv("G3_OUTPUT_HEIGHT");
+    _outputHeight=height ? (unsigned)atoi(height) : G3OutputDefaultHeight;
     return self;
 }
 - (void)layout {
@@ -420,7 +422,9 @@ static id<MTLTexture> pictureOutput(id<MTLTexture> source) {
 #endif
 static void snapshot(id<MTLTexture> image) {
 #if G3_PLAY_ASPECT
-    image=pictureOutput(image);
+    // Prefer the scene-sized picture that the window really shows.
+    id<MTLTexture> shown=readbackScreen.displayedPicture;
+    image=shown.width>image.width ? shown : pictureOutput(image);
     if (!image) { gow3_ios_post_stop("Metal picture capture failed"); return; }
 #endif
     NSUInteger w = image.width, h = image.height;
@@ -1060,6 +1064,10 @@ int main(int argc, const char **argv) {
         G3Screen *screen=[G3Screen new];
 #if G3_PLAY_ASPECT
         if (interactive) screen.upscaleMode=g3SupportsUpscale(screen.device,G3UpscaleDefault) ? G3UpscaleDefault : G3UpscaleOff;
+        const char *upscale=getenv("G3_UPSCALE");
+        if (interactive && upscale) for (G3UpscaleMode mode=G3UpscaleOff;mode<=G3UpscaleHybrid;mode++)
+            if (!strcmp(upscale,(const char *[]){"off","spatial","temporal","hybrid"}[mode]) && g3SupportsUpscale(screen.device,mode))
+                screen.upscaleMode=mode;
         int limit=g3MacFPSLimit(getenv("G3_MAC_FPS_LIMIT"));
         const char *fg=getenv("G3_FRAMEGEN");
         if (limit<0 || (fg && strcmp(fg,"1") && strcmp(fg,"0"))) {

@@ -16,7 +16,7 @@ import play_texture_trace as trace
 
 class TextureTrace(unittest.TestCase):
     def test_only_known_tiler_is_observed(self):
-        body = trace.ENTRY + "\n    original(c);\n}"
+        body = f"void f_{trace.ENTRY}(BbCpu *c) {{" + "\n    original(c);\n}"
         with patch.object(trace, "SHA256", hashlib.sha256(body.encode()).hexdigest()):
             for invalid in ("", body + body, body.replace("original", "changed"), body[:-1]):
                 with self.assertRaises(ValueError):

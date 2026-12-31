@@ -936,8 +936,12 @@ static int g3ProfileDigest(const char *dir,const char *name,const char *expected
 }
 #if G3_PLAY_ASPECT
 static int g3PlayProfileValid(const char *dir) {
-    return g3ProfileDigest(dir,"boot-linked.bin","cfe06e28a5822282b2e4b69d1cffc76fde5232339b08fcfcf5965e313b88bbfa")
-        && g3ProfileDigest(dir,"patches.bin","ed2ac3d9904f8d8b71ac63d568c0fb1775f77976cc80de773798a9dfd5fd1a16")
+    // CUSA01740 or CUSA01623. The linked AOT serves only one of them; the
+    // runtime function hashes reject the other.
+    return ((g3ProfileDigest(dir,"boot-linked.bin","cfe06e28a5822282b2e4b69d1cffc76fde5232339b08fcfcf5965e313b88bbfa")
+          && g3ProfileDigest(dir,"patches.bin","ed2ac3d9904f8d8b71ac63d568c0fb1775f77976cc80de773798a9dfd5fd1a16"))
+         || (g3ProfileDigest(dir,"boot-linked.bin","b1ed3b9da32d6df60926820f270792d549efa46da14ae5cc7b684ac982c9e283")
+          && g3ProfileDigest(dir,"patches.bin","d7e0cc7a06951116aee64f611348bd3d211c45095d6dd5ce9cee8694e9b505c7")))
         && g3ProfileDigest(dir,"content.bin","60fafb7ce3c56e0d209ad77657f42ace2c2159e06521ae23aa35cfff2de4fb3d");
 }
 #endif

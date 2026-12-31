@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bind the seven src/cheat_hook.h options in the CUSA01740 Play AOT units."""
-import hashlib
 from pathlib import Path
+
+from guest_version import find
 
 # Each entry pins a complete translated function. There are two rage writers,
 # and only the final health store after the clamp is a cheat site. The old
@@ -58,14 +59,10 @@ def edit(cheat):
 
 
 def bind_site(source, entry, digest, cheat):
-    marker = f"void f_{entry}(BbCpu *c) {{"
-    if source.count(marker) != 1:
-        raise ValueError(f"Missing or duplicate {cheat} function {entry}")
-    start = source.index(marker)
-    end = source.index("\n}", start) + 2
+    start, end, _ = find(source, entry, digest, cheat)
     body = source[start:end]
     original, replacement = edit(cheat)
-    if hashlib.sha256(body.encode()).hexdigest() != digest or body.count(original) != 1:
+    if body.count(original) != 1:
         raise ValueError(f"Unqualified {cheat} translation at {entry}")
     return source[:start] + body.replace(original, replacement) + source[end:]
 

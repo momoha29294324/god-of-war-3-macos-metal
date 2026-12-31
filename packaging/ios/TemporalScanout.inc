@@ -30,7 +30,14 @@
                       writes:(G3ScanoutWrites *)writes error:(NSError **)error {
     G3TemporalSource *old=writes.temporal;
     if (!_temporalActive) {
-        if (old) writes.temporal=nil;
+        // Without a temporal scaler the display can still use every pixel of a
+        // scene larger than the registered surface (see encodeDirect).
+        if (g3DirectScene(color,logical)) {
+            if (old && old->color==color && !old->depth) return YES;
+            G3TemporalSource *direct=[G3TemporalSource new];
+            direct->color=color;
+            writes.temporal=direct;
+        } else if (old) writes.temporal=nil;
         return YES;
     }
     if (old && old->frame==_sceneFrame && (old->depth || !_temporalZ)) return YES;
@@ -70,6 +77,37 @@
     return YES;
 }
 
+// Off and spatial modes: copy the scaled scene through the VideoOut color
+// pass at its own size. The logical copy stays for screenshots and readback.
+- (BOOL)encodeDirect:(G3TemporalSource *)scene picture:(G3Picture *)picture commands:(id<MTL4CommandBuffer>)cb
+            settings:(G3VideoColor)settings view:(id<MTLTexture> *)view error:(NSError **)error {
+    G3Picture *direct=&_direct[picture-_displayRing->g_pring];
+    id<MTLTexture> color=scene->color;
+    G3PlayExtent size={(unsigned)color.width,(unsigned)color.height};
+    if (!direct->tex || direct->tex.width!=size.width || direct->tex.height!=size.height) {
+        *direct=(G3Picture){0};
+        direct->tex=g3FXTexture(_device,MTLPixelFormatBGRA8Unorm,size,0);
+        direct->tex.label=@"GNM VideoOut scene copy";
+        if (!direct->tex) return NO;
+        if (picture==_displayRing->g_pring) g3RenderLog("Metal 4 direct scene %ux%u",size.width,size.height);
+    }
+    id<MTLTexture> source=direct->view;
+    if (!source || source.parentTexture!=color) source=g3BGR(color,MTLPixelFormatBGRA8Unorm);
+    if (!g3PictureBindings(direct,source,settings,error)) return NO;
+    [cb useResidencySet:direct->resident];
+    id<MTL4ComputeCommandEncoder> copy=[cb computeCommandEncoder];
+    if (!copy) return NO;
+    orderedCompute(copy);
+    [copy setComputePipelineState:_gamma];
+    [copy setArgumentTable:direct->args];
+    [copy dispatchThreads:MTLSizeMake(size.width,size.height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [copy endEncoding];
+    picture->enhanced=direct->tex;
+    picture->spatialAfterTemporal=self.upscaleMode==G3UpscaleSpatial;
+    *view=source;
+    return YES;
+}
+
 // Advance history on the original VideoOut copy only. Display callbacks,
 // framegen captures and repeated presentation of a drawable never advance it.
 - (BOOL)encodeTemporal:(G3TemporalSource *)scene logical:(id<MTLTexture>)logical picture:(G3Picture *)picture
@@ -83,6 +121,8 @@
         _temporal=nil;
         picture->enhanced=nil;
         picture->spatialAfterTemporal=NO;
+        if (scene && _gamma && g3DirectScene(scene->color,logical))
+            return [self encodeDirect:scene picture:picture commands:cb settings:settings view:view error:error];
         return YES;
     }
     G3PlayExtent input={(unsigned)color.width,(unsigned)color.height};

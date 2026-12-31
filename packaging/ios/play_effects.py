@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bind optional game effects in the private CUSA01740 Play translation."""
-import hashlib
 from pathlib import Path
 import re
+
+from guest_version import SHIFTS, find, moved
 
 EXPOSURE_SHA256 = "561f92536a889507af8a706c6ab3fca2a7b85010694311c48a356fdce990a7a1"
 CAMERA_UNIT = "recomp_00001.c"
@@ -31,25 +32,19 @@ GATES = {
          "G3SSAO", "20be87"),
     ),
 }
+UNQUALIFIED_01623 = ("G3Bloom", "G3MotionBlur", "G3SSAO")
 
 
 def qualified_body(source, entry, digest, effect):
-    marker = f"void f_{entry}(BbCpu *c) {{"
-    if source.count(marker) != 1:
-        raise ValueError(f"Missing or duplicate {effect} entry")
-    start = source.index(marker)
-    end = source.index("\n}", start) + 2
-    body = source[start:end]
-    if hashlib.sha256(body.encode()).hexdigest() != digest:
-        raise ValueError(f"Unqualified {effect} translation")
-    return start, end, body
+    start, end, shift = find(source, entry, digest, effect)
+    return start, end, source[start:end], shift
 
 
 def bind_camera_shake(source):
     # The registration at 0x114320 gives CameraSway and CameraShake separate
     # owners. At 0x3f563 only the latter's transform is loaded, after both
     # updates. Leave the effect clocks and the stored guest matrices intact.
-    start, end, body = qualified_body(source, "3f490", CAMERA_SHA256, "CameraShake")
+    start, end, body, _ = qualified_body(source, "3f490", CAMERA_SHA256, "CameraShake")
     loads = "\n".join(
         f"rc_vset(&vr[{reg}], rc_vld((0x{offset:x}ull + r[0]), 16), 16, 1);"
         for reg, offset in zip((0, 1, 2, 9), (0x90, 0xa0, 0xb0, 0xc0))
@@ -65,7 +60,7 @@ def bind_exposure(source):
     # The immediate draw helper sums every enabled attribute to get stride.
     # A stale float2 makes its 60-byte triangle yield only 60 / 28 = 2 vertices,
     # leaving the death screen's 1x1 luminance in place after a retry.
-    start, end, body = qualified_body(source, "1642d0", EXPOSURE_SHA256, "HDRLuminance")
+    start, end, body, _ = qualified_body(source, "1642d0", EXPOSURE_SHA256, "HDRLuminance")
     position = "r[6] = (uint32_t)(0x0ull);\nr[2] = (uint32_t)(0x14ull);"
     if body.count(position) != 1:
         raise ValueError("Missing HDRLuminance position binding")
@@ -80,8 +75,11 @@ def bind_exposure(source):
 
 
 def bind_gate(source, entry, digest, effect, target):
-    start, end, body = qualified_body(source, entry, digest, effect)
-    label = f"L_{target}"
+    if effect in UNQUALIFIED_01623 and f"void f_{moved(entry, SHIFTS[1])}(BbCpu *c) {{" in source:
+        # This CUSA01623 body differs from the pinned one: the effect stays on.
+        return source
+    start, end, body, shift = qualified_body(source, entry, digest, effect)
+    label = f"L_{moved(target, shift)}"
     if body.count(label + ":") != 1:
         raise ValueError(f"Unqualified {effect} translation")
 
