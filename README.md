@@ -1,83 +1,108 @@
-# God of War III Remastered on Apple Silicon
+# God of War III on Mac: native Apple Silicon port with Metal 4
 
-[Português brasileiro](README.pt-BR.md) · [Español](README.es.md)
+*God of War III Remastered* (PS4, **CUSA01623**) running natively on macOS: no Rosetta, no Wine, no Vulkan or MoltenVK. The game's x86-64
+code is translated to ARM64 ahead of time, and its graphics commands go straight to Metal 4. 60 real frames per second, 60 generated ones,
+so 120 on screen.
 
-**Forked from [xPXavierx/gow3-macos-arm64](https://github.com/xPXavierx/gow3-macos-arm64).**
-This fork develops **Play**, a native ARM64 port for iPhone, iPad and Mac.
-Play compiles the game’s CPU code ahead of time and translates PS4 graphics
-commands directly to Metal 4. The Mac test app shares the renderer with iOS
-so developers can reproduce scenes and compare results across devices.
+**No game files here: you need your own copy.** The code and shaders produced from the game are not here either. They are made on your Mac,
+from your copy, when you build.
 
-This is an experimental source repository. Bring your own compatible game
-dump. Full campaign compatibility remains unverified.
+This is a modified version of [**devinhurry/gow3-apple-native**](https://github.com/devinhurry/gow3-apple-native), which did the hard part.
+That project targets CUSA01740, and also runs on iPhone and iPad: go there for those. See [Credits](#credits).
 
-## Choose a target
+> **Status: early, January 2027.** It starts and plays. Only the opening and the first fights have been tested, on one Mac: MacBook Pro
+> M5, 24 GB, macOS 27.2. Nobody has finished the game with it yet.
 
-| Target | Game version and graphics | Start here |
-| --- | --- | --- |
-| iPhone and iPad · Play | CUSA01740 v01.00 · Metal 4 | [Device setup and controls](packaging/ios/PLAY.md#run-on-a-registered-device) |
-| Apple Silicon Mac · Play | CUSA01740 v01.00 · Metal 4 | [Mac test builds and first-battle replay](docs/ios-metal4-migration.md#mac-本地测试包与复测) (Chinese) |
-| Apple Silicon Mac · desktop launcher | CUSA01623 v1.02 or a matching CUSA01740 dump · Vulkan via MoltenVK | [Launcher setup and supported dumps](packaging/macos/launcher/COMMUNITY.md) |
+## What this version adds
 
-The [upstream releases](https://github.com/xPXavierx/gow3-macos-arm64/releases)
-provide the original Mac desktop app. For this fork’s Metal 4 changes, build
-from `main` using the instructions below.
+- **CUSA01623 support** in the Metal 4 engine, reading the game straight from its folder (no 48 GB image to build).
+- **1080p rendering at 120 Hz** for this version of the game, upscaled with MetalFX.
+- **Our own frame generation**, driven by the game's motion vectors and depth. About 3.5 W less on the GPU than MetalFX frame interpolation
+  in our first scripted comparison (10.9 and 11.2 W, against 14.6 W).
+- **Far fewer first-run freezes**: 614 pipelines for this version are ready at startup. With an empty cache, frames over 40 ms went from
+  65 to 10 (one run each).
+- **Rendering fixes**: solid foliage, bloom at high resolution.
+- **Less waste**: two full-screen copies removed per pair of frames, Metal resources reused from one frame to the next, lighter memory
+  barriers in the translated code.
+- **A double-clickable app** that keeps a copy of your saves at every launch.
 
-## Run Play on iPhone or iPad
+## Known problems
 
-1. Use a device running iOS or iPadOS 26 or later with Metal 4 and BC texture
-   support. [Sign the Play IPA](packaging/ios/PLAY.md#sign-locally) for your
-   device and install it.
-2. Copy your game image and the **matching graphics image** to local storage.
-   Keep both files outside the IPA. Play accepts full, compact and opening
-   DMROMFS1 game images.
-3. Select both files in Play. If the graphics package fails verification,
-   use the `shaders-<fingerprint>.img` produced with that IPA. Play checks
-   the complete hashes even when two packages share the same six-character
-   filename suffix.
+- **It runs hot.** 46 to 50 W for the whole Mac and about 100 °C on the chip in a busy fight. This is what we are working on.
+- Generated frames can show small dots along a blade, faded particles, and doubled tutorial text when the camera moves.
+- A short freeze can still happen the first time an effect appears in a new place.
+- The window's own dialogs are in French for now.
+- Not tested: most of the game, loading a save after a restart, other Macs, other versions of the game.
 
-For CUSA01740, press **○** to confirm the brightness, New Game and difficulty
-prompts. Press **×** to skip the opening.
+## What you need
 
-## Build and contribute
+- An Apple Silicon Mac with macOS 26 or later, and the full Xcode with its Metal toolchain.
+- `brew install python@3.12 cmake ninja`
+- Your own decrypted copy of CUSA01623, version 01.00. The build checks `eboot.bin` and stops if yours is different.
+- The [0.4.22 release of gow3-macos-arm64](https://github.com/xPXavierx/gow3-macos-arm64/releases/tag/v0.4.22). It provides the translator's
+  sources. **Play with it first**: its shader cache (`User/cache/CUSA01623`) is what the Metal 4 shaders are converted from. An effect it
+  never met is compiled while you play.
 
-Clone this repository using **Code** on GitHub. From the checkout root, run
+## Build
 
 ```sh
-git switch main
-git submodule update --init --recursive
+git clone --recurse-submodules https://github.com/momoha29294324/god-of-war-3-macos-metal
+cd god-of-war-3-macos-metal
+
+export GOW3_BUILD="$HOME/GOW3-Build"                       # no spaces in this path
+export GOW3_GAME="/path/to/CUSA01623"                      # the folder that contains eboot.bin
+export GOW3_RELEASE_APP="/path/to/God of War III.app"      # the 0.4.22 release
+export GOW3_SHADER_CACHE="/path/to/User/cache/CUSA01623"   # written by that release
+
+mkdir -p "$GOW3_BUILD/deps"
+python3.12 -B packaging/ios/play_deps.py --deps "$GOW3_BUILD/deps" --host --jobs 3
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S "$GOW3_BUILD/deps/spirv-cross" -B "$GOW3_BUILD/deps/cross-cli"
+cmake --build "$GOW3_BUILD/deps/cross-cli"
+
+python3.12 -B tools/mac-cusa01623/prepare.py
+python3.12 -B tools/mac-cusa01623/build.py
+tools/mac-cusa01623/app.sh
 ```
 
-**Play** requires an Apple Silicon Mac running macOS 26 or later, full Xcode
-with the Metal toolchain, ARM64 Python 3.12, CMake, Ninja and SPIRV-Cross.
-The [local build guide](packaging/ios/PLAY.md#build-locally) lists the pinned
-TouchNX revision, upstream compiler tools, [launcher artwork](docs/ios-launcher-preview/README.md)
-and local game and shader inputs. Use `--play` for gameplay builds. Add
-`--host` to both build commands to include the Mac test target.
+These scripts are cleaned-up copies of the ones used for our own build. The whole sequence has **not been rerun from scratch yet**: if a
+step fails, open an issue with its output, without personal paths or game files.
 
-For an unsigned iPhone and iPad build, see the [IPA-only GitHub Actions guide](packaging/ios/PLAY.md#github-actions-for-ipa-builds).
+**Do not share the app you build**: it contains code and data made from the game.
 
-**Desktop launcher** builds use a separate toolchain. Follow the
-[ARM64 compiler guide](packaging/macos/aot/README.md), [runtime and renderer
-build](packaging/macos/native/README.md#dependencies-and-builds) and
-[app packaging instructions](packaging/macos/launcher/COMMUNITY.md#packaging-from-source-maintainers-only).
+## Play
 
-For graphics issues, check [shader coverage](packaging/ios/SHADER_COVERAGE.md)
-and the [performance measurements on main](docs/main-fps-ledger.md) (Chinese).
-When reporting a problem, include the target, commit, device, OS, game revision
-and steps to reproduce. Remove personal paths and device identifiers from logs.
-Keep game files, saves, generated game code and memory captures private.
+| Key | Effect |
+|---|---|
+| Cmd+F | Full screen / window |
+| F | Show frames per second |
+| Cmd+O | Output and MetalFX settings |
+| Cmd+R | Rendering resolution |
+| Cmd+Q | Quit |
 
-## Credits and license
+A controller is recommended (the code supports the DualSense, rumble included). Keyboard: WASD to move, J square, I triangle, K cross, L circle,
+Q and E for L1 and R1, U and O for L2 and R2.
 
-- [Felipe Prado’s gow3_pc](https://github.com/FelipePrado0/gow3_pc), [bbport](https://github.com/deadinside28/bloodborne_pc) and [shadPS4](https://github.com/shadps4-emu/shadPS4) — port and runtime foundations.
-- [GOW3rehooked](https://github.com/cuesta4/GOW3rehooked) and [OlympusPort](https://github.com/KaueSantosOFC/OlympusPort) — shader tools and game-specific optimizations.
-- [nxnative](https://github.com/seedds/nxnative) and [ps4-native-mac](https://github.com/manjarqo/ps4-native-mac) — Metal command recording and GCN translation.
-- [Daedalus](https://github.com/erickmendes22/gow3_android_daedalus_fork) — effect controls and buffer copy optimizations.
+Keep the window visible: frame generation stops when it is covered. Saves and the log are in
+`~/Library/Application Support/God of War III Metal`. Settings are in `tools/mac-cusa01623/settings.sh`; run `app.sh` again after a change.
 
-Thanks to Supermedo, cuesta4, bloodborne-native, Khronos/MoltenVK and the runtime,
-codec and shader library authors. [Full credits and revisions](docs/CREDITS.md).
+## Credits
 
-[GPL-2.0-or-later](LICENSE). Third-party components retain their own licenses.
-This project is not affiliated with Sony Interactive Entertainment or Santa Monica
-Studio. No game assets, dump, saves or prepared game code are distributed.
+- [devinhurry/gow3-apple-native](https://github.com/devinhurry/gow3-apple-native): the Metal 4 engine this repository starts from
+  (commit `65a67a0`).
+- [xPXavierx/gow3-macos-arm64](https://github.com/xPXavierx/gow3-macos-arm64): the macOS ARM64 port.
+- [FelipePrado0/gow3_pc](https://github.com/FelipePrado0/gow3_pc), [bbport](https://github.com/deadinside28/bloodborne_pc),
+  [bloodborne-native](https://github.com/bloodborne-native) and [shadPS4](https://github.com/shadps4-emu/shadPS4): port, recompiler and runtime.
+- [GOW3rehooked](https://github.com/cuesta4/GOW3rehooked), [OlympusPort](https://github.com/KaueSantosOFC/OlympusPort) and
+  [Daedalus](https://github.com/erickmendes22/gow3_android_daedalus_fork): shader tools and game-specific work.
+- [nxnative](https://github.com/seedds/nxnative) and [ps4-native-mac](https://github.com/manjarqo/ps4-native-mac): Metal command recording,
+  shader translation and the image format used by `tools/mac-cusa01623/touchnx`.
+
+[Full credits and revisions](docs/CREDITS.md).
+
+## License
+
+[GPL-2.0-or-later](LICENSE), like the projects it is built on. Third-party parts keep their own licenses. The first commit is the original
+project, without its promotional artwork and project automation; every change since then is in the history.
+
+Not affiliated with Sony Interactive Entertainment or Santa Monica Studio. God of War is their trademark. No game assets, dump, saves or
+prepared game code are distributed here.
