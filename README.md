@@ -24,13 +24,16 @@ That project targets CUSA01740, and also runs on iPhone and iPad: go there for t
 - **Rendering fixes**: solid foliage, bloom at high resolution.
 - **Less waste**: two full-screen copies removed per pair of frames, Metal resources reused from one frame to the next, lighter memory
   barriers in the translated code.
+- **Effects are remembered**: up to 4,096 effects met while playing are kept and ready at the next launch. The original
+  limits (512 effects, 8 MB) suit a shorter session.
 - **A double-clickable app** that keeps a copy of your saves at every launch.
 
 ## Known problems
 
 - **It runs hot.** 46 to 50 W for the whole Mac and about 100 °C on the chip in a busy fight. This is what we are working on.
 - Generated frames can show small dots along a blade, faded particles, and doubled tutorial text when the camera moves.
-- A short freeze can still happen the first time an effect appears in a new place.
+- A short freeze (0.1 to 0.7 s) can still happen the first time an effect appears, mostly in cutscenes and new areas. It is gone the next
+  time. Preparing the effects of the whole game ahead is in progress.
 - The window's own dialogs are in French for now.
 - Not tested: most of the game, loading a save after a restart, other Macs, other versions of the game.
 
@@ -73,6 +76,7 @@ step fails, open an issue with its output, without personal paths or game files.
 
 | Key | Effect |
 |---|---|
+| F9, or a click on the DualSense touchpad | Keep a picture of this moment in the session report |
 | Cmd+F | Full screen / window |
 | F | Show frames per second |
 | Cmd+O | Output and MetalFX settings |
@@ -83,7 +87,8 @@ A controller is recommended (the code supports the DualSense, rumble included). 
 Q and E for L1 and R1, U and O for L2 and R2.
 
 Keep the window visible: frame generation stops when it is covered. Saves and the log are in
-`~/Library/Application Support/God of War III Metal`. Settings are in `tools/mac-cusa01623/settings.sh`; run `app.sh` again after a change.
+`~/Library/Application Support/God of War III Metal`, with one report per session in `reports/`: your pictures, memory and CPU use, hitches, and the
+crash report if there is one. Settings are in `tools/mac-cusa01623/settings.sh`; run `app.sh` again after a change.
 
 ## Credits
 

@@ -6,7 +6,7 @@ for f in play-test rom.img shaders.img Game/Pair.plist; do [ -e "$O/$f" ] || { e
 pgrep -x play-test >/dev/null && { echo "close the game first"; exit 1; }
 N="$B/.new.app"; rm -rf "$N"; mkdir -p "$N/Contents/MacOS" "$N/Contents/Resources"; R="$N/Contents/Resources"
 cp "$H/launch.sh" "$N/Contents/MacOS/launch"; chmod +x "$N/Contents/MacOS/launch"; cp -c "$O/play-test" "$N/Contents/MacOS/"
-cp "$H/settings.sh" "$R/"; cp -c "$O/rom.img" "$O/shaders.img" "$R/"; cp -cR "$O/Game" "$R/Game"; readlink "$B/GOW3/GOW3" > "$R/game-folder"
+cp "$H/settings.sh" "$H/watch.py" "$R/"; cp -c "$O/rom.img" "$O/shaders.img" "$R/"; cp -cR "$O/Game" "$R/Game"; readlink "$B/GOW3/GOW3" > "$R/game-folder"
 cat > "$N/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleExecutable</key><string>launch</string><key>CFBundleIdentifier</key><string>local.gow3.metal4.game</string>
