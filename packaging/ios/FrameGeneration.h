@@ -341,7 +341,8 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
         [set addAllocation:textures[i]];
     }
     [set addAllocation:job->slot->generated];
-    id<MTLTexture> depthBefore=before->scene->motionDepth;
+    G3TemporalSource *sceneBefore=before ? before->scene : nil;
+    id<MTLTexture> depthBefore=sceneBefore ? sceneBefore->motionDepth : nil;
     if (middle) {
         // A first picture, or one after a picture without motion, has no pair.
         if (depthBefore.width!=depth.width || depthBefore.height!=depth.height) reset=YES;
