@@ -65,6 +65,9 @@ typedef struct {
     id<MTLTexture> tex;
     // The logical copy remains intact for screenshots, guest reads and tests.
     id<MTLTexture> enhanced;
+    // The latest enhanced picture can be read directly by frame generation.
+    // This job outlives all its GPU reads, including the next interpolation.
+    __weak id enhancedReader;
     BOOL spatialAfterTemporal;
     id scene; // G3TemporalSource with motion, for the frame interpolator
     id<MTLBuffer> backing;

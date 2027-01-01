@@ -124,6 +124,14 @@
     G3PlayExtent output=g3UnpackScene(atomic_load(&_outputPixels));
     G3UpscalePlan plan=g3UpscalePlan(self.upscaleMode,color.width,color.height,output.width,output.height);
     G3PlayExtent size=plan.temporal;
+    // A published slot cannot gain another reader after reserveWrite. A
+    // delayed pair may still hold the old texture when the ring wraps. Give
+    // this write fresh storage instead of waiting or overwriting its input.
+    if (picture->enhancedReader) {
+        picture->enhancedReader=nil;
+        picture->enhanced=nil;
+        _direct[picture-_displayRing->g_pring]=(G3Picture){0};
+    }
     picture->scene=scene && scene->motion ? scene : nil;
     if (!size.width) {
         [_temporal detachTextures];

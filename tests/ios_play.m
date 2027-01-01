@@ -19,6 +19,7 @@ NSURL *g3TraceReportURL(void) { return traceReport; }
 #import <MetalFX/MetalFX.h>
 #endif
 #include "RenderDiagnostic.h"
+#include "RenderOptions.h"
 #include "NativePlayDefaults.h"
 #import "FPSHUD.h"
 #import "Volumes.h"
@@ -450,6 +451,11 @@ static void saveRaw(id<MTLTexture> image,unsigned texel,NSString *path) {
 void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,id<MTLTexture> depth,uint64_t ticket,uint64_t frame) {
     static unsigned left,run;
     if (!benchmark) return;
+    // A single, uncompressed sample can verify the scene in a long replay
+    // without blocking the VideoOut thread on a PNG encoder.
+    if (!unlink("snapraw"))
+        saveRaw(picture,4,[NSString stringWithFormat:@"raw-%llu-%lux%lu.bgra",ticket,
+            (unsigned long)picture.width,(unsigned long)picture.height]);
     if (!left && !unlink("snapseq")) { left=5; ++run; }
     if (!left) return;
     --left;
@@ -742,8 +748,8 @@ static BOOL hostSceneRequest(const char *path) {
 void g3_host_frame(id<MTLTexture> image,int rendered) {
     // Volatile benchmark evidence only. Emit after the bounded run, not
     // during timing. The ring covers the whole selected 720-output window.
-    // Keep the whole five-minute 60 Hz combat window, plus the opening.
-    enum { PaceSamples=32768 };
+    // Keep the opening and a full ten-minute 60 Hz combat window.
+    enum { PaceSamples=65536 };
     static struct { unsigned frame; uint64_t ns; bool fresh, pixelChanged; } pace[PaceSamples];
     static uint64_t precedingOutput;
     if (rendered) {
@@ -795,7 +801,21 @@ void g3_host_frame(id<MTLTexture> image,int rendered) {
     }
     G3BenchPad pad={0,1,128,128,128,128};
     int fields=0;
-    if (benchPadSocket) {
+    // Optional frame-indexed replay. Input never depends on shell sleeps
+    // or the speed of the previous run. Use the same pad path as manual tests.
+    static FILE *sequence;
+    static unsigned next;
+    if (benchmark && frames==1 && !benchPadSocket) sequence=fopen("pad-sequence.txt","r");
+    if (sequence) {
+        if (!next && fscanf(sequence,"%u",&next)!=1) {
+            fclose(sequence);
+            sequence=NULL;
+        } else if (frames>=next) {
+            fields=fscanf(sequence,"%x %u %u %u %u %u",&pad.buttons,&pad.hold,&pad.lx,&pad.ly,&pad.rx,&pad.ry);
+            if (fields!=6 || frames!=next) gow3_ios_post_stop("Invalid benchmark pad sequence");
+            next=0;
+        }
+    } else if (benchPadSocket) {
         fields=g3ReadBenchPad(STDIN_FILENO,&pad);
         if (fields<0) {
             perror("benchmark pad input");
@@ -961,6 +981,17 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     if (desktop.width<=0 || desktop.height<=0) return 5;
     const CGFloat scale=MIN(1,MIN(1280/desktop.width,900/desktop.height));
     bounds.size=NSMakeSize(round(desktop.width*scale),round(desktop.height*scale));
+    // The logical projection rounds to four pixels. At native output a
+    // one-point mismatch forces a second full-screen resample after MetalFX.
+    // Grow the initial window by at most two points, never shrink or crop it.
+    const BOOL spatialPair=screen.frameGeneration && screen.upscaleMode==G3UpscaleSpatial;
+    const char *output=getenv("G3_OUTPUT_HEIGHT");
+    if (spatialPair && output && !strcmp(output,"0")) {
+        G3PlayExtent logical=g3PlayExtent(720,bounds.size.width,bounds.size.height);
+        if (logical.width>=bounds.size.width && logical.width<=bounds.size.width+2 &&
+            logical.height>=bounds.size.height && logical.height<=bounds.size.height+2)
+            bounds.size=CGSizeMake(logical.width,logical.height);
+    }
     screen.playViewport=bounds.size;
     if (!configureScene(screen)) return 2;
 #endif
@@ -978,6 +1009,13 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     host.window.contentView=host.view;
     host.window.releasedWhenClosed=NO;
     host.view.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
+#if G3_PLAY_ASPECT
+    if (spatialPair && g3RenderSwitch("G3_DIRECT_SCALE",true)) {
+        // The window shows opaque VideoOut RGB, just like g3_screen_fragment.
+        host.view.framebufferOnly=NO;
+        host.view.layer.opaque=YES;
+    }
+#endif
     host.view.enableSetNeedsDisplay=YES;
     host.view.paused=YES;
     host.view.autoResizeDrawable=YES;

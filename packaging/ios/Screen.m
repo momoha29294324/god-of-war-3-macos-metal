@@ -4493,15 +4493,7 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
     // no longer describes the camera or the output view after a live switch.
     if (self.showVideo || plan || !drawable) aspect=1;
 #endif
-    float crop[] = {fminf(1,aspect), fminf(1,1/aspect)};
-    id<MTLBuffer> uv = [_device newBufferWithBytes:crop length:sizeof(crop) options:MTLResourceStorageModeShared];
-    if (!uv) return NO;
-    MTL4ArgumentTableDescriptor *layout = [MTL4ArgumentTableDescriptor new];
-    layout.maxBufferBindCount = 1;
-    layout.maxTextureBindCount = 1;
-    id<MTL4ArgumentTable> table = [_device newArgumentTableWithDescriptor:layout error:error];
-    if (!table) return NO;
-    [table setAddress:uv.gpuAddress atIndex:0];
+    BOOL direct=NO;
     id<MTLTexture> sampled=source;
 #if G3_PLAY_ASPECT
     id<MTL4FXSpatialScaler> fx=nil;
@@ -4526,6 +4518,16 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
             if (fx!=cached)
                 g3RenderLog("Metal 4 MetalFX spatial %lux%lu -> %ux%u",(unsigned long)source.width,
                             (unsigned long)source.height,size.width,size.height);
+            // A 1:1 display triangle just reads and writes the very same
+            // pixels. For a writable, opaque drawable MetalFX can produce
+            // those pixels in place. Keep the triangle for any aspect fit.
+            direct=!target.framebufferOnly && drawable.layer.opaque && aspect==1.f &&
+                   fx.outputWidth==target.width && fx.outputHeight==target.height &&
+                   fx.outputTextureFormat==target.pixelFormat &&
+                   (target.usage & fx.outputTextureUsage)==fx.outputTextureUsage;
+            if (fx!=cached) g3RenderLog("MetalFX drawable direct=%d opaque=%d size=%lux%lu usage=%lu required=%lu",direct,
+                drawable.layer.opaque,(unsigned long)target.width,(unsigned long)target.height,
+                (unsigned long)target.usage,(unsigned long)fx.outputTextureUsage);
             sampled=fx.outputTexture;
         } else if (cached) {
             g3RenderLog("Metal 4 output linear %lux%lu -> %lux%lu",(unsigned long)source.width,
@@ -4535,14 +4537,27 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
         else _spatialScaler=fx;
     }
 #endif
-    [table setTexture:sampled.gpuResourceID atIndex:0];
 
     id<MTLResidencySet> resources = [_device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
                                                                     error:error];
     if (!resources) return NO;
-    [resources addAllocation:uv];
+    id<MTLBuffer> uv=nil;
+    id<MTL4ArgumentTable> table=nil;
+    if (!direct) {
+        float crop[] = {fminf(1,aspect), fminf(1,1/aspect)};
+        uv = [_device newBufferWithBytes:crop length:sizeof(crop) options:MTLResourceStorageModeShared];
+        if (!uv) return NO;
+        MTL4ArgumentTableDescriptor *layout = [MTL4ArgumentTableDescriptor new];
+        layout.maxBufferBindCount = 1;
+        layout.maxTextureBindCount = 1;
+        table = [_device newArgumentTableWithDescriptor:layout error:error];
+        if (!table) return NO;
+        [table setAddress:uv.gpuAddress atIndex:0];
+        [table setTexture:sampled.gpuResourceID atIndex:0];
+        [resources addAllocation:uv];
+        if (sampled!=source) [resources addAllocation:sampled];
+    }
     [resources addAllocation:source];
-    if (sampled!=source) [resources addAllocation:sampled];
     if (!drawable) [resources addAllocation:target];
     [resources commit];
     id<MTL4CommandAllocator> allocator = [_device newCommandAllocator];
@@ -4554,34 +4569,40 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
 #if G3_PLAY_ASPECT
     if (fx) {
         fx.colorTexture=source;
+        if (direct) fx.outputTexture=target;
         [fx encodeToCommandBuffer:commands];
+        // Never keep a drawable in the cached scaler across frames.
+        if (direct) fx.outputTexture=sampled;
     }
 #endif
-    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
-    pass.colorAttachments[0].texture = target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) {
-        [commands endCommandBuffer];
-        return NO;
-    }
-    orderedRender(encoder);
-    [encoder setRenderPipelineState:_pipeline];
-    [encoder setArgumentTable:table atStages:MTLRenderStageVertex | MTLRenderStageFragment];
-    [encoder setViewport:(MTLViewport){0, 0, target.width, target.height, 0, 1}];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!direct) {
+        MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) {
+            [commands endCommandBuffer];
+            return NO;
+        }
+        orderedRender(encoder);
+        [encoder setRenderPipelineState:_pipeline];
+        [encoder setArgumentTable:table atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+        [encoder setViewport:(MTLViewport){0, 0, target.width, target.height, 0, 1}];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 #if G3_PLAY_ASPECT
-    // orderedRender made the scaler's writes visible to this read. Finish
-    // sampling before the next frame on this queue reuses its private output.
-    if (fx) [encoder barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll
-                      visibilityOptions:MTL4VisibilityOptionDevice];
+        // orderedRender made the scaler's writes visible to this read. Finish
+        // sampling before the next frame on this queue reuses its private output.
+        if (fx) [encoder barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll
+                          visibilityOptions:MTL4VisibilityOptionDevice];
 #endif
-    [encoder endEncoding];
+        [encoder endEncoding];
+    }
     [commands endCommandBuffer];
 
     MTL4CommitOptions *options = [MTL4CommitOptions new];
-    NSArray *inFlight = @[allocator, commands, table, resources, uv, source, target, _pipeline];
+    NSArray *inFlight = direct ? @[allocator, commands, resources, source, target] :
+        @[allocator, commands, table, resources, uv, source, target, _pipeline];
 #if G3_PLAY_ASPECT
     if (fx) inFlight=[inFlight arrayByAddingObject:fx];
 #endif
