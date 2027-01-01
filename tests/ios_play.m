@@ -287,6 +287,13 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
 }
 @end
 
+// AppKit pushes a new window back inside the screen. The corner mode wants it past the edge.
+@interface G3CornerWindow : NSWindow
+@end
+@implementation G3CornerWindow
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen { (void)screen; return frame; }
+@end
+
 @interface G3HostWindow : NSObject <NSWindowDelegate,NSApplicationDelegate>
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) G3HostView *view;
@@ -938,8 +945,13 @@ static void waitForPipelines(G3Screen *screen,G3HostWindow *host) {
 // AppKit and MTKView stay on the main thread; the guest entry point must not
 // block that run loop. The callback is delivered on main after a VideoOut flip.
 static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
+    NSRunningApplication *previous=NSWorkspace.sharedWorkspace.frontmostApplication;
     NSApplication *app=[NSApplication sharedApplication];
-    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    // Measurements can run in a corner while the desktop stays in use: full size,
+    // mostly past the screen edge, and never taking the keyboard.
+    const char *cornerSetting=getenv("G3_WINDOW_CORNER");
+    const BOOL corner=benchmark && cornerSetting && !strcmp(cornerSetting,"1");
+    [app setActivationPolicy:corner ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
     G3HostWindow *host=[G3HostWindow new];
     NSRect bounds=NSMakeRect(0,0,1280,720);
 #if G3_PLAY_ASPECT
@@ -950,7 +962,7 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     screen.playViewport=bounds.size;
     if (!configureScene(screen)) return 2;
 #endif
-    host.window=[[NSWindow alloc] initWithContentRect:bounds
+    host.window=[[(corner ? G3CornerWindow.class : NSWindow.class) alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
     host.view=[[G3HostView alloc] initWithFrame:bounds device:screen.device];
@@ -1006,10 +1018,15 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     // Open on the desktop in use. A window on another one counts as hidden.
     host.window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace|NSWindowCollectionBehaviorFullScreenPrimary;
     [host.window center];
+    if (corner) {
+        const NSRect desk=NSScreen.mainScreen.frame;
+        [host.window setFrameTopLeftPoint:NSMakePoint(NSMaxX(desk)-280,NSMinY(desk)+230)];
+    }
     if (benchmark) {
         // A covered window stops frame generation and falsifies a measurement.
         host.window.level=NSFloatingWindowLevel;
-        [host.window orderFront:nil];
+        if (corner) [host.window orderFrontRegardless];
+        else [host.window orderFront:nil];
         NSNumber *screenID=host.window.screen.deviceDescription[@"NSScreenNumber"];
         CGDisplayModeRef mode=screenID ? CGDisplayCopyDisplayMode(screenID.unsignedIntValue) : NULL;
         printf("G3 texuse window visible=%d display=%u refresh_hz=%.3f\n",
@@ -1019,6 +1036,21 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     else [host.window makeKeyAndOrderFront:nil];
     [host.window makeFirstResponder:host.view];
     if (!benchmark) [app activate];
+    // AppKit can still bring a program started from a shell to the front.
+    if (corner && previous && ![previous isEqual:NSRunningApplication.currentApplication]) {
+        __block id token=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
+            object:app queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                (void)note;
+                if (token) [NSNotificationCenter.defaultCenter removeObserver:token];
+                token=nil; // once: a later click is the player's choice
+                [app yieldActivationToApplication:previous];
+                [previous activateFromApplication:NSRunningApplication.currentApplication options:0];
+            }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            if (token) [NSNotificationCenter.defaultCenter removeObserver:token];
+            token=nil;
+        });
+    }
     puts("Mac controls: WASD left stick; arrows D-pad; I/J/K/L triangle/square/cross/circle; Q/E L1/R1; U/O L2/R2; Z/X L3/R3; Return or Escape Options; Tab touchpad; keypad 8/2/4/6 right stick; F toggles FPS HUD; Cmd-R changes scene size; Cmd-W closes.");
 #if G3_PLAY_ASPECT
     CGSize launchPixels=g3OutputPixels(host.view.bounds.size,G3OutputDefaultHeight,1);
