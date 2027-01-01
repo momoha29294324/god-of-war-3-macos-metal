@@ -465,6 +465,7 @@ static NSData *g3TransferOffsets(G3TransferMap *cache,unsigned mode,unsigned w,u
     id<MTLTexture> _motionVelocity, _motionDepth, _motionHalf, _motionOut[G3MotionRing], _depthOut[G3MotionRing];
     id<MTLBuffer> _motionBuffer[G3MotionRing];
     id<MTLComputePipelineState> _gameMotionDepth, _gameMotionColor, _motionPin;
+    NSArray<id<MTLComputePipelineState>> *_middle; // our own halfway picture
 #endif
     id<MTLTexture> _images[2];
     id<MTLSamplerState> _sampler, _pointSampler;
@@ -4356,17 +4357,20 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
     _resolveDepthOnly=[compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:error];
     if (!_resolveDepthOnly) return NO;
 #if TARGET_OS_OSX && G3_PLAY_ASPECT
-    // G3_FRAMEGEN_MODE=flow keeps the older block matcher.
+    // G3_FRAMEGEN_MODE=metalfx uses Apple's interpolator, flow the older block matcher.
     const char *mode=getenv("G3_FRAMEGEN_MODE");
     if (self.frameGeneration && !(mode && !strcmp(mode,"flow")) && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:_device]) {
         NSArray *names=@[@"g3_game_motion_depth",@"g3_game_motion_color",@"g3_motion_pin"];
-        id<MTLComputePipelineState> made[3];
-        for (unsigned i=0;i<3;++i) {
+        const BOOL own=!(mode && !strcmp(mode,"metalfx"));
+        if (own) names=[names arrayByAddingObjectsFromArray:@[@"g3_mid_clear",@"g3_mid_mark",@"g3_mid_fill"]];
+        id<MTLComputePipelineState> made[6]={nil};
+        for (unsigned i=0;i<names.count;++i) {
             compute.computeFunctionDescriptor=function(depthLibrary,names[i]);
             made[i]=[compiler newComputePipelineStateWithDescriptor:compute compilerTaskOptions:nil error:error];
             if (!made[i]) return NO;
         }
         _gameMotionDepth=made[0]; _gameMotionColor=made[1]; _motionPin=made[2];
+        if (own) _middle=@[made[3],made[4],made[5]];
     }
 #endif
     if (g3RenderSwitch("G3_EXPOSURE_TAIL",true)) {

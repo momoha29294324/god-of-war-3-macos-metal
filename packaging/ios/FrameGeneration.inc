@@ -114,6 +114,8 @@
         G3FrameGeneration *session=[G3FrameGeneration new];
         session->layer=layer; session->generation=scene; session->screenRate=screenRate;
         session->pin=_motionPin;
+        session->middle=_middle;
+        session->inputScale=g3MotionScale();
         session->width=width; session->height=height; session->spatial=spatial; session->temporal=enhanced;
 #if TARGET_OS_OSX
         session->screen=view.window.screen;

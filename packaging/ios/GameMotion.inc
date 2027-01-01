@@ -9,6 +9,13 @@
     _motionFrame=_sceneFrame;
 }
 
+// The interpolator takes motion and depth smaller than the picture.
+static unsigned g3MotionScale(void) {
+    static unsigned scale;
+    if (!scale) { const char *s=getenv("G3_FRAMEGEN_INPUT"); scale=s && !strcmp(s,"full") ? 1 : 2; }
+    return scale;
+}
+
 static simd_float4 g3Column(const float *c) { return simd_make_float4(c[0],c[1],c[2],c[3]); }
 static simd_float3 g3Unproject(const float *c,float x,float y,float z) {
     simd_float4 w=g3Column(c+4)*x+g3Column(c+8)*y+

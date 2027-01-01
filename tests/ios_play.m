@@ -447,7 +447,7 @@ static void saveRaw(id<MTLTexture> image,unsigned texel,NSString *path) {
         [raw writeToFile:path atomically:YES];
 }
 // "snapseq" keeps five pictures in a row with their motion.
-void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,uint64_t ticket,uint64_t frame) {
+void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,id<MTLTexture> depth,uint64_t ticket,uint64_t frame) {
     static unsigned left,run;
     if (!benchmark) return;
     if (!left && !unlink("snapseq")) { left=5; ++run; }
@@ -456,6 +456,7 @@ void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,uint64_t tick
     NSString *name=[NSString stringWithFormat:@"seq-%02u-%u-t%llu-f%llu",run,5-left,ticket,frame];
     saveRaw(picture,4,[name stringByAppendingString:@".bgra"]);
     if (motion) saveRaw(motion,4,[name stringByAppendingString:@".rg16f"]);
+    if (depth) saveRaw(depth,4,[name stringByAppendingString:@".r32f"]);
 }
 void g3_host_generated(id<MTLTexture> generated,id<MTLTexture> next,id<MTLTexture> before,id<MTLTexture> motion,id<MTLTexture> depth) {
     static unsigned count;

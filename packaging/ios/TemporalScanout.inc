@@ -38,7 +38,7 @@
             G3TemporalSource *direct=[G3TemporalSource new];
             direct->color=color!=logical ? color : nil;
             direct->frame=_sceneFrame;
-            if (fresh && ![self encodeGameMotion:direct size:(G3PlayExtent){(unsigned)color.width,(unsigned)color.height} error:error]) return NO;
+            if (fresh && ![self encodeGameMotion:direct size:(G3PlayExtent){(unsigned)color.width/g3MotionScale(),(unsigned)color.height/g3MotionScale()} error:error]) return NO;
             writes.temporal=direct;
         } else if (g3DirectScene(color,logical)) {
             if (old && old->color==color && !old->depth) return YES;

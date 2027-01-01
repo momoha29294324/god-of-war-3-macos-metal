@@ -65,7 +65,7 @@ enum { G3FGSlots=5, G3FGInFlight=3 };
 #if TARGET_OS_OSX
 // Test host only: save one generated picture and the two real ones around it.
 extern void g3_host_generated(id<MTLTexture> generated,id<MTLTexture> next,id<MTLTexture> before,id<MTLTexture> motion,id<MTLTexture> depth) __attribute__((weak_import));
-extern void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,uint64_t ticket,uint64_t frame) __attribute__((weak_import));
+extern void g3_host_captured(id<MTLTexture> picture,id<MTLTexture> motion,id<MTLTexture> depth,uint64_t ticket,uint64_t frame) __attribute__((weak_import));
 #endif
 typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3FGPresent *);
 @interface G3FrameGeneration : NSObject<CAMetalDisplayLinkDelegate> {
@@ -76,8 +76,10 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     unsigned sourceRate;
     BOOL spatial,temporal;
     id<MTL4FXSpatialScaler> scaler;
-    id<MTLComputePipelineState> pin; // set: MetalFX interpolation from game motion
+    id<MTLComputePipelineState> pin; // set: interpolation from game motion
+    NSArray<id<MTLComputePipelineState>> *middle; // clear, mark, fill. nil: MetalFX interpolates
     NSUInteger width, height;
+    unsigned inputScale; // motion and depth are this many times smaller
 #if TARGET_OS_OSX
     NSScreen *screen;
 #endif
@@ -100,7 +102,9 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     FgFlow *_flow;
     id<MTL4FXFrameInterpolator> _interpolator;
     id<MTLTexture> _pinMotion, _pinDepth;
-    id<MTL4ArgumentTable> _pinArgs;
+    id<MTL4ArgumentTable> _pinArgs, _middleArgs;
+    id<MTLBuffer> _marks, _range[G3FGSlots];
+    unsigned _rangeNext;
     G3FGJob *_before;
     G3FGSlot *_slots[G3FGSlots];
     NSMutableArray<G3FGJob *> *_jobs;
@@ -120,7 +124,7 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     // A midpoint needs its following original first, plus the GPU time to make
     // it. Hold originals back by whole refreshes until pairs fit, but never
     // show one later than two refreshes after its source interval.
-    double _lag, _flowTime;
+    double _lag, _flowTime, _flowGPU;
     unsigned _lateRun, _flowSamples;
 }
 
@@ -163,15 +167,23 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
         d.colorTextureFormat=d.outputTextureFormat=MTLPixelFormatBGRA8Unorm;
         d.depthTextureFormat=MTLPixelFormatR32Float;
         d.motionTextureFormat=MTLPixelFormatRG16Float;
-        d.inputWidth=d.outputWidth=width; d.inputHeight=d.outputHeight=height;
-        _interpolator=[d newFrameInterpolatorWithDevice:device compiler:compiler];
-        G3PlayExtent size={(unsigned)width,(unsigned)height};
+        d.outputWidth=width; d.outputHeight=height;
+        d.inputWidth=width/inputScale; d.inputHeight=height/inputScale;
+        if (!middle) _interpolator=[d newFrameInterpolatorWithDevice:device compiler:compiler];
+        G3PlayExtent size={(unsigned)d.inputWidth,(unsigned)d.inputHeight};
         _pinMotion=g3FXTexture(device,MTLPixelFormatRG16Float,size,_interpolator.motionTextureUsage);
         _pinDepth=g3FXTexture(device,MTLPixelFormatR32Float,size,_interpolator.depthTextureUsage);
         MTL4ArgumentTableDescriptor *layout=[MTL4ArgumentTableDescriptor new];
         layout.maxTextureBindCount=6;
         _pinArgs=[device newArgumentTableWithDescriptor:layout error:error];
-        if (!_interpolator || !_pinMotion || !_pinDepth || !_pinArgs) return NO;
+        if (middle) {
+            layout.maxBufferBindCount=2;
+            _middleArgs=[device newArgumentTableWithDescriptor:layout error:error];
+            _marks=[device newBufferWithLength:d.inputWidth*d.inputHeight*4 options:MTLResourceStorageModePrivate];
+            for (unsigned i=0;i<G3FGSlots;++i) _range[i]=[device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+            if (!_middleArgs || !_marks || !_range[G3FGSlots-1]) return NO;
+        }
+        if (!(middle || _interpolator) || !_pinMotion || !_pinDepth || !_pinArgs) return NO;
         _interpolator.fence=[device newFence];
     } else {
         _flow=fg_flow_new(device,compiler,library,width,height,error);
@@ -266,7 +278,7 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
 
 - (void)captured:(G3FGJob *)job {
 #if TARGET_OS_OSX
-    if (pin && g3_host_captured) g3_host_captured(job->slot->original,job->scene ? job->scene->motion : nil,job->ticket,job->scene ? job->scene->frame : 0);
+    if (pin && g3_host_captured) g3_host_captured(job->slot->original,job->scene ? job->scene->motion : nil,job->scene ? job->scene->motionDepth : nil,job->ticket,job->scene ? job->scene->frame : 0);
 #endif
     [_jobs addObject:job];
     if (!job->interpolate) {
@@ -296,6 +308,7 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
         dispatch_async(self->_worker, ^{
             job->processing=NO;
 #if TARGET_OS_OSX
+            if (feedback.GPUEndTime>feedback.GPUStartTime) self->_flowGPU+=feedback.GPUEndTime-feedback.GPUStartTime;
             if (!error && result>0 && g3_host_generated) g3_host_generated(job->slot->generated,job->slot->original,
                 job->before ? job->before->slot->original : nil,job->scene ? job->scene->motion : nil,job->scene ? job->scene->motionDepth : nil);
 #endif
@@ -315,7 +328,7 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     G3TemporalSource *scene=job->scene;
     _before=job;
     id<MTLTexture> motion=scene->motion,depth=scene->motionDepth;
-    if (motion.width!=width || motion.height!=height) return 0;
+    if (motion.width!=width/inputScale || motion.height!=height/inputScale) return 0;
     reset|=!before || scene->cut;
     id<MTLTexture> last=(before ?: job)->slot->original;
     job->before=before;
@@ -328,24 +341,67 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
         [set addAllocation:textures[i]];
     }
     [set addAllocation:job->slot->generated];
+    id<MTLTexture> depthBefore=before->scene->motionDepth;
+    if (middle) {
+        // A first picture, or one after a picture without motion, has no pair.
+        if (depthBefore.width!=depth.width || depthBefore.height!=depth.height) reset=YES;
+        else [set addAllocation:depthBefore];
+        [set addAllocation:_marks];
+        for (unsigned i=0;i<G3FGSlots;++i) [set addAllocation:_range[i]];
+    }
     [set commit];
     job->resident=set;
     [cb useResidencySet:set];
     id<MTL4ComputeCommandEncoder> enc=[cb computeCommandEncoder];
     if (!enc) return -1;
     orderedCompute(enc);
+#if TARGET_OS_OSX
+    // Measurement only: what the pair costs without the interpolator.
+    static int plain=-1;
+    if (plain<0) { const char *probe=getenv("G3_FRAMEGEN_PROBE"); plain=probe && !strcmp(probe,"copy"); }
+    if (plain) {
+        [enc copyFromTexture:job->slot->original toTexture:job->slot->generated];
+        [enc endEncoding];
+        return !reset && _onscreen;
+    }
+#endif
     [enc setComputePipelineState:pin];
     [enc setArgumentTable:_pinArgs];
-    [enc dispatchThreads:MTLSizeMake(width,height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [enc dispatchThreads:MTLSizeMake(motion.width,motion.height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
     [enc barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
     [enc endEncoding];
+    if (middle) {
+        if (reset) return 0;
+        id<MTLBuffer> range=_range[_rangeNext++%G3FGSlots];
+        float planes[2]={scene->nearPlane,scene->farPlane};
+        memcpy(range.contents,planes,sizeof(planes));
+        NSArray<id<MTLTexture>> *inputs=@[job->slot->original,last,_pinMotion,_pinDepth,depthBefore,job->slot->generated];
+        for (unsigned i=0;i<6;++i) [_middleArgs setTexture:inputs[i].gpuResourceID atIndex:i];
+        [_middleArgs setAddress:range.gpuAddress atIndex:0];
+        [_middleArgs setAddress:_marks.gpuAddress atIndex:1];
+        enc=[cb computeCommandEncoder];
+        if (!enc) return -1;
+        orderedCompute(enc);
+        [enc setArgumentTable:_middleArgs];
+        const MTLSize sizes[3]={MTLSizeMake(motion.width*motion.height,1,1),MTLSizeMake(motion.width,motion.height,1),MTLSizeMake(width,height,1)};
+        for (unsigned i=0;i<3;++i) {
+            if (i) [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            [enc setComputePipelineState:middle[i]];
+            [enc dispatchThreads:sizes[i] threadsPerThreadgroup:i ? MTLSizeMake(8,8,1) : MTLSizeMake(256,1,1)];
+        }
+        [enc barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+        [enc endEncoding];
+        return _onscreen;
+    }
     id<MTL4FXFrameInterpolator> fx=_interpolator;
     fx.colorTexture=job->slot->original;
     fx.prevColorTexture=last;
     fx.motionTexture=_pinMotion;
     fx.depthTexture=_pinDepth;
     fx.outputTexture=job->slot->generated;
-    fx.motionVectorScaleX=fx.motionVectorScaleY=1;
+    static float unit=0;
+    if (!unit) { const char *s=getenv("G3_FRAMEGEN_UNIT"); unit=s ? strtof(s,NULL) : 1; if (!(unit>0)) unit=1; }
+    fx.motionVectorScaleX=fx.motionVectorScaleY=unit;
     fx.jitterOffsetX=fx.jitterOffsetY=0;
     fx.deltaTime=(float)(before && job->time>before->time ? job->time-before->time : job->interval);
     fx.nearPlane=scene->nearPlane; fx.farPlane=scene->farPlane;
@@ -409,9 +465,9 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     if (original) {
         if (++_originals%120==0)
         {
-            g3RenderLog("framegen original_submits=%u generated_submits=%u generated_shown=%u total_shown=%u late=%u ready_ms=%.1f lag_ms=%.1f",
-                        _originals,_generated,_generatedShown,_shown,_late,_flowSamples ? _flowTime*1e3/_flowSamples : 0,_lag*1e3);
-            _flowTime=0; _flowSamples=0;
+            g3RenderLog("framegen original_submits=%u generated_submits=%u generated_shown=%u total_shown=%u late=%u ready_ms=%.1f lag_ms=%.1f gpu_ms=%.2f",
+                        _originals,_generated,_generatedShown,_shown,_late,_flowSamples ? _flowTime*1e3/_flowSamples : 0,_lag*1e3,_flowSamples ? _flowGPU*1e3/_flowSamples : 0);
+            _flowGPU=0; _flowTime=0; _flowSamples=0;
         }
     } else ++_generated;
     return 1;

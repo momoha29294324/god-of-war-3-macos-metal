@@ -136,15 +136,92 @@ kernel void g3_motion_pin(texture2d<float,access::read> now [[texture(0)]],textu
         uint2 p [[thread_position_in_grid]]) {
     float2 v=motionIn.read(p).xy;
     float z=depthIn.read(p).x;
-    if (dot(v,v)>1.f) {
+    const int n=now.get_width()/motionOut.get_width();
+    if (dot(v,v)*n*n>1.f) {
         uint2 last(now.get_width()-1,now.get_height()-1);
         bool same=true;
-        for (int y=-1;y<=1 && same;++y) for (int x=-1;x<=1;++x) {
-            uint2 q=uint2(clamp(int2(p)+int2(x,y),int2(0),int2(last)));
+        for (int y=-1;y<=n && same;++y) for (int x=-1;x<=n;++x) {
+            uint2 q=uint2(clamp(int2(p)*n+int2(x,y),int2(0),int2(last)));
             if (any(abs(now.read(q).rgb-before.read(q).rgb)>1.5f/255.f)) { same=false; break; }
         }
         if (same) { v=0; z=0; }
     }
     motionOut.write(float4(v,0,0),p);
     depthOut.write(float4(z,0,0,1),p);
+}
+
+// Picture halfway between two real ones, from the game's own motion and depth.
+// 1. Every motion sample marks the cell it crosses at mid-time, nearest surface first.
+// 2. Every pixel follows the best mark back to both pictures, and drops the side
+//    where that surface is hidden. Far lighter than MetalFX's interpolator.
+struct MidParams { float nearPlane, farPlane; };
+static inline float midDistance(float z,constant MidParams &m) {
+    return m.nearPlane*m.farPlane/max(m.farPlane-z*(m.farPlane-m.nearPlane),1e-6f);
+}
+kernel void g3_mid_clear(device uint *marks [[buffer(1)]],uint i [[thread_position_in_grid]]) { marks[i]=0xffffffffu; }
+kernel void g3_mid_mark(texture2d<float,access::read> motion [[texture(2)]],texture2d<float,access::read> depth [[texture(3)]],
+        constant MidParams &m [[buffer(0)]],device atomic_uint *marks [[buffer(1)]],uint2 p [[thread_position_in_grid]]) {
+    const int2 size(motion.get_width(),motion.get_height());
+    const float2 v=motion.read(p).xy;
+    const int2 to=int2(floor(float2(p)+.5f+.5f*v));
+    if (any(to<0) || any(to>=size)) return;
+    const float z=depth.read(p).x;
+    const float far=z<=0.f ? 0.f : saturate(log2(midDistance(z,m)/m.nearPlane)/log2(m.farPlane/m.nearPlane));
+    const uint key=min(uint(far*4095.f),4094u)<<20 | (p.y*uint(size.x)+p.x);
+    atomic_fetch_min_explicit(&marks[to.y*size.x+to.x],key,memory_order_relaxed);
+}
+struct MidSide { float3 before, now; float va, vb; };
+static inline float midKey(uint key) { return float(key>>20)/4095.f; }
+kernel void g3_mid_fill(texture2d<float> now [[texture(0)]],texture2d<float> before [[texture(1)]],
+        texture2d<float,access::read> motion [[texture(2)]],texture2d<float,access::read> depth [[texture(3)]],
+        texture2d<float,access::read> depthBefore [[texture(4)]],texture2d<float,access::write> out [[texture(5)]],
+        constant MidParams &m [[buffer(0)]],const device uint *marks [[buffer(1)]],uint2 p [[thread_position_in_grid]]) {
+    constexpr sampler s(coord::pixel,filter::linear,address::clamp_to_edge);
+    const int2 size(motion.get_width(),motion.get_height());
+    const float2 whole(out.get_width(),out.get_height());
+    const float n=whole.x/size.x;
+    const float2 at=float2(p)+.5f,cell=at/n-.5f;
+    const int2 corner=int2(floor(cell));
+    const float2 part=cell-float2(corner);
+    // Marks around this pixel, with their weight. Cells crossed by nothing
+    // (stretched or uncovered surfaces, picture edges) borrow the motion found there now.
+    float2 v[4]; float key[4],z[4],w[4];
+    for (int k=0;k<4;++k) {
+        const int2 q=clamp(corner+int2(k&1,k>>1),int2(0),size-1);
+        const uint mark=marks[q.y*size.x+q.x],id=mark&0xfffffu;
+        const bool empty=mark==0xffffffffu;
+        const uint2 from=empty ? uint2(q) : uint2(id%uint(size.x),id/uint(size.x));
+        v[k]=motion.read(from).xy;
+        z[k]=depth.read(from).x;
+        key[k]=empty ? 1.f : midKey(mark);
+        w[k]=(k&1 ? part.x : 1-part.x)*(k>>1 ? part.y : 1-part.y)+.001f;
+    }
+    float best=INFINITY; float3 color=0;
+    for (int k=0;k<4;++k) {
+        bool seen=false;
+        for (int j=0;j<k && !seen;++j) seen=all(abs(v[j]-v[k])<.5f);
+        if (seen) continue;
+        // One smooth motion per surface.
+        float2 sum=0; float total=0;
+        for (int j=0;j<4;++j) {
+            const float2 gap=v[j]-v[k];
+            if (dot(gap,gap)<2.f+.01f*dot(v[k],v[k]) && abs(key[j]-key[k])<.03f) { sum+=v[j]*w[j]; total+=w[j]; }
+        }
+        const float2 move=total>0 ? sum/total : v[k];
+        const float2 a=at+.5f*move*n,b=at-.5f*move*n;
+        const float3 ca=before.sample(s,a).rgb,cb=now.sample(s,b).rgb;
+        float va=all(a>=0) && all(a<=whole),vb=all(b>=0) && all(b<=whole);
+        if (z[k]>0.f) {
+            const float here=midDistance(z[k],m);
+            const float za=midDistance(depthBefore.read(uint2(clamp(int2(a/n),int2(0),size-1))).x,m);
+            const float zb=midDistance(depth.read(uint2(clamp(int2(b/n),int2(0),size-1))).x,m);
+            va*=1-smoothstep(.1f,.3f,abs(za-here)/here);
+            vb*=1-smoothstep(.1f,.3f,abs(zb-here)/here);
+        }
+        const float3 c=va+vb>.01f ? (ca*va+cb*vb)/(va+vb) : .5f*(ca+cb);
+        const float3 gap=abs(ca-cb);
+        const float cost=mix(.35f,mix(.1f,max3(gap.x,gap.y,gap.z),min(va,vb)),max(va,vb))+.05f*key[k]-.08f*w[k];
+        if (cost<best) { best=cost; color=c; }
+    }
+    out.write(float4(color,1),p);
 }
