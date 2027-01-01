@@ -359,17 +359,17 @@ static void compareOutput(id<MTLTexture> image, int rendered) {
 extern void g3_dialog_finish(int choice,const char *text);
 void g3_show_dialog(const char *title, const char *text, const char *const *items,
                     unsigned count, int focus) {
+    // A benchmark can stage a single checkpoint in its private User
+    // directory. Answer only the first stock Load dialog. The guest
+    // still selects, mounts and reads the slot through the normal path.
+    static atomic_flag loaded=ATOMIC_FLAG_INIT;
+    const char *load=getenv("G3_BENCH_LOAD_ONLY_SLOT");
+    if (benchmark && load && !strcmp(load,"1") && title && !strcmp(title,"Load game") &&
+        !text && items && count==1 && !atomic_flag_test_and_set(&loaded)) {
+        g3_dialog_finish(0,NULL);
+        return;
+    }
     if (!interactive) {
-        // A benchmark can stage a single checkpoint in its private User
-        // directory. Answer only the first stock Load dialog. The guest
-        // still selects, mounts and reads the slot through the normal path.
-        static atomic_flag loaded=ATOMIC_FLAG_INIT;
-        const char *load=getenv("G3_BENCH_LOAD_ONLY_SLOT");
-        if (benchmark && load && !strcmp(load,"1") && title && !strcmp(title,"Load game") &&
-            !text && items && count==1 && !atomic_flag_test_and_set(&loaded)) {
-            g3_dialog_finish(0,NULL);
-            return;
-        }
         fprintf(stderr,"System dialog needs interaction: %s (%u options)\n",title,count);
         gow3_ios_post_stop("Interactive system dialog");
         return;
