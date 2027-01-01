@@ -36,6 +36,7 @@ static __weak G3Screen *readbackScreen;
 static _Atomic unsigned currentOutput;
 static _Atomic uint64_t hostDraws, hostVideoOutSize;
 static BOOL benchmark,benchPadSocket;
+static atomic_bool keepMoment; // set on the main thread, read after the next picture
 static BOOL interactive;
 #if G3_AIR_CHECKPOINT_READ
 extern bool g3AirCheckpointPayloadRead(void);
@@ -286,6 +287,10 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
         return;
     }
 #endif
+    if (!benchmark && event.keyCode==kVK_F9) {
+        if (!event.isARepeat) atomic_store(&keepMoment,true);
+        return;
+    }
     if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode==kVK_ANSI_W) {
         [self.window performClose:nil]; return;
     }
@@ -551,6 +556,42 @@ static void snapshot(id<MTLTexture> image) {
     if (!png || ![png writeToFile:path atomically:YES]) gow3_ios_post_stop("GPU snapshot write failed");
     if (hi-lo>32) lastVisible=frames;
     printf("Metal 4 output %u %lux%lu red=%u..%u\n",frames,w,h,lo,hi);
+}
+
+// Touchpad click or F9: keep this moment in the session report. The pixels are
+// copied here, the PNG is written on another thread.
+static void saveMoment(id<MTLTexture> image) {
+    const char *folder=getenv("G3_REPORT_DIR");
+    if (!folder) return;
+#if G3_PLAY_ASPECT
+    id<MTLTexture> shown=readbackScreen.displayedPicture;
+    image=shown.width>image.width ? shown : pictureOutput(image);
+#endif
+    if (!image) return;
+    const NSUInteger w=image.width,h=image.height;
+    NSMutableData *pixels=[NSMutableData dataWithLength:w*h*4];
+    if (![readbackScreen readTexture:image region:MTLRegionMake2D(0,0,w,h) bytes:pixels.mutableBytes row:4*w]) return;
+    const unsigned frame=frames;
+    printf("Moment kept at frame %u\n",frame);
+    NSString *directory=@(folder);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{ @autoreleasepool {
+        CGDataProviderRef data=CGDataProviderCreateWithCFData((CFDataRef)pixels);
+        CGColorSpaceRef rgb=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef picture=data && rgb ? CGImageCreate(w,h,8,32,4*w,rgb,
+            (CGBitmapInfo)kCGImageAlphaNoneSkipFirst|kCGBitmapByteOrder32Little,data,NULL,false,kCGRenderingIntentDefault) : NULL;
+        if (picture) {
+            NSDateFormatter *clock=[NSDateFormatter new];
+            clock.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            clock.dateFormat=@"HH'h'mm'm'ss";
+            NSString *name=[NSString stringWithFormat:@"capture-%@-image%u.png",[clock stringFromDate:NSDate.date],frame];
+            NSData *png=[[[NSBitmapImageRep alloc] initWithCGImage:picture] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            const BOOL saved=[png writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES];
+            CGImageRelease(picture);
+            dispatch_async(dispatch_get_main_queue(),^{ if (saved) [[NSSound soundNamed:@"Tink"] play]; else NSBeep(); });
+        }
+        if (rgb) CGColorSpaceRelease(rgb);
+        if (data) CGDataProviderRelease(data);
+    }});
 }
 
 // The callback's arrival window and the drawable's presentation time are
@@ -929,6 +970,13 @@ void g3_host_frame(id<MTLTexture> image,int rendered) {
 #endif
     if ((!interactive && !benchmark && (frames==1 || frames==stopAfter || (interval && !(frames%interval)))) || !unlink("snapshot"))
         snapshot(image);
+    if (interactive && !benchmark) {
+        extern bool g3_pad_touchpad_clicked(void);
+        const bool clicked=g3_pad_touchpad_clicked();
+        // A file named "moment" asks for the same picture from a script.
+        const bool asked=!(frames%30) && !unlink("moment");
+        if (clicked | asked | atomic_exchange(&keepMoment,false)) saveMoment(image);
+    }
     if ((stopAfter && frames>=stopAfter) || !unlink("finish")) {
         if (benchmark && !finished) {
             unsigned first=frames>=PaceSamples ? frames-PaceSamples+1 : 2;

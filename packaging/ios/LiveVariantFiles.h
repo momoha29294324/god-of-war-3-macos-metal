@@ -9,7 +9,12 @@
 #import <sys/file.h>
 #import <unistd.h>
 
+// A whole campaign meets far more variants than one fight: keep them all.
+#if TARGET_OS_OSX
+enum { G3LiveDiskRecords=4096, G3LiveDiskFile=G3LiveRecordFileLimit, G3LiveDiskScan=8192 };
+#else
 enum { G3LiveDiskRecords=512, G3LiveDiskFile=G3LiveRecordFileLimit, G3LiveDiskScan=1024 };
+#endif
 static BOOL g3LiveHex(NSString *s) {
     if (![s isKindOfClass:NSString.class] || s.length!=64) return NO;
     return [s rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:

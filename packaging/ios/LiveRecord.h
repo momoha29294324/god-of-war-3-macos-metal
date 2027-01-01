@@ -3,6 +3,7 @@
 // never persist guest pointers, current descriptors, slot numbers or tokens.
 #pragma once
 #include <CommonCrypto/CommonDigest.h>
+#include <TargetConditionals.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,7 +19,12 @@ typedef struct {
     size_t sourceBytes;
 } G3LiveRecordView;
 enum { G3LiveRecordHeader = 64, G3LiveRecordDigest = 32, G3LiveRecordPartLimit = 1 << 18,
-       G3LiveRecordFileLimit = 1 << 18, G3LiveRecordMemoryLimit = 8 << 20 };
+       G3LiveRecordFileLimit = 1 << 18,
+#if TARGET_OS_OSX
+       G3LiveRecordMemoryLimit = 192 << 20 };
+#else
+       G3LiveRecordMemoryLimit = 8 << 20 };
+#endif
 static inline uint32_t g3LiveLE32(const uint8_t *p) {
     return p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
 }

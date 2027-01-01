@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <stdbool.h>
+#include <TargetConditionals.h>
 #include "third_party/nxnative/dm/gfx/nvn/nvn_hmap.h"
 
 // Preserve the previous number of PSO owners without the whole-table cliff.
 // The vendor map is exact and grows on demand. A bounded second-chance ring
 // only chooses a single old entry under pressure; hits don't move list nodes.
+#if TARGET_OS_OSX
+enum { G3PsoResidentLimit=4096 };
+#else
 enum { G3PsoResidentLimit=1024 };
+#endif
 typedef struct G3PsoSlot {
     void *value;
     uint32_t index;

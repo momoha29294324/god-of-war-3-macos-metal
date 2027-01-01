@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <TargetConditionals.h>
 
 enum {
     G3StageTextureLimit = 16,
@@ -45,7 +46,11 @@ static inline bool g3LiveBufferRange(uintptr_t *address,size_t *bytes,uint32_t *
 #ifdef __cplusplus
 extern "C" {
 #endif
+#if TARGET_OS_OSX
+enum { G3LiveCacheLimit = 4096 };
+#else
 enum { G3LiveCacheLimit = 512 };
+#endif
 // A cache probe must not translate a different specialization just because
 // the same program once needed a live variant.
 typedef enum { G3LiveLookupOnly, G3LiveCompileIfMissing } G3LiveMode;

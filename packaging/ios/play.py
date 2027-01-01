@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -139,7 +140,12 @@ def link(sdk, resources, profile, work, touchnx, jobs, deps, shaders=None, *, in
     for path in [live_objects[0], *libraries]:
         with Path(path).open("rb") as stream:
             translator.update(hashlib.file_digest(stream, "sha256").digest())
-    flags.append(f'-DG3_TRANSLATOR_ID="{translator.hexdigest()}"')
+    # G3_TRANSLATOR_ID keeps translations already on this Mac. Only valid when the
+    # translator's output did not change, for example after a cache size change.
+    kept = os.environ.get("G3_TRANSLATOR_ID", "")
+    if kept and not re.fullmatch("[0-9a-f]{64}", kept):
+        raise ValueError("G3_TRANSLATOR_ID must be a SHA-256")
+    flags.append(f'-DG3_TRANSLATOR_ID="{kept or translator.hexdigest()}"')
     objects = renderer_objects(sdk, work/sdk/"play-renderer", flags, sources) + live_objects
     command = [*compiler(sdk), "-fobjc-arc", "-fblocks", *objects, *native, *aot, *libraries,
                     *(ff / "lib" / ("lib" + n + ".a")

@@ -382,6 +382,22 @@ static int32_t readState(int32_t handle, PadData *out) {
     return 0;
 }
 
+#if TARGET_OS_OSX && defined(GOW3_IOS_PLAY)
+// The game reads the Create button as its touchpad. The real touchpad click is
+// free: the Mac window uses it to keep a picture of the moment.
+bool g3_pad_touchpad_clicked(void) {
+    static bool held;
+    bool down=false;
+    @autoreleasepool {
+        GCExtendedGamepad *pad=currentPad();
+        if ([pad isKindOfClass:GCDualSenseGamepad.class]) down=((GCDualSenseGamepad *)pad).touchpadButton.isPressed;
+    }
+    bool clicked=down && !held;
+    held=down;
+    return clicked;
+}
+#endif
+
 static int32_t readPad(int32_t handle, PadData *data, int count) {
     if (count < 1 || count > 64) return ERR_INVALID_ARG;
     int32_t error = readState(handle,data);
