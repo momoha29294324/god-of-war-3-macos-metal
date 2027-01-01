@@ -327,6 +327,53 @@ static NSData *g3TransferOffsets(G3TransferMap *cache,unsigned mode,unsigned w,u
     return data;
 }
 
+#if G3_PLAY_ASPECT
+// One direct presentation: its allocator, command buffer and residency set are
+// free again after GPU feedback. 120 presentations a second reuse a few.
+@interface G3PresentSlot : NSObject {
+@public
+    id<MTL4CommandAllocator> allocator;
+    id<MTL4CommandBuffer> commands;
+    id<MTLResidencySet> resident;
+    id<MTLTexture> source;
+}
+@end
+@implementation G3PresentSlot
+@end
+static os_unfair_lock g3PresentLock=OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<G3PresentSlot *> *g3PresentIdle;
+enum { G3PresentIdleMax=8 };
+static G3PresentSlot *g3TakePresentSlot(id<MTLDevice> device,id<MTLTexture> source) {
+    G3PresentSlot *slot=nil;
+    os_unfair_lock_lock(&g3PresentLock);
+    // Least recently used first, unless one already holds this picture.
+    for (G3PresentSlot *s in g3PresentIdle) if (s->source==source) { slot=s; break; }
+    if (!slot && g3PresentIdle.count==G3PresentIdleMax) slot=g3PresentIdle.firstObject;
+    if (slot) [g3PresentIdle removeObjectIdenticalTo:slot];
+    os_unfair_lock_unlock(&g3PresentLock);
+    if (!slot) {
+        slot=[G3PresentSlot new];
+        slot->allocator=[device newCommandAllocator];
+        slot->commands=[device newCommandBuffer];
+        slot->resident=[device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+        if (!slot->allocator || !slot->commands || !slot->resident) return nil;
+    } else [slot->allocator reset];
+    if (slot->source!=source) {
+        [slot->resident removeAllAllocations];
+        [slot->resident addAllocation:source];
+        [slot->resident commit];
+        slot->source=source;
+    }
+    return slot;
+}
+static void g3ReturnPresentSlot(G3PresentSlot *slot) {
+    os_unfair_lock_lock(&g3PresentLock);
+    if (!g3PresentIdle) g3PresentIdle=[NSMutableArray array];
+    if (g3PresentIdle.count<G3PresentIdleMax) [g3PresentIdle addObject:slot];
+    os_unfair_lock_unlock(&g3PresentLock);
+}
+#endif
+
 @implementation G3Screen {
 #if TARGET_OS_OSX
     int _refreshQueue;
@@ -4538,8 +4585,16 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
     }
 #endif
 
-    id<MTLResidencySet> resources = [_device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
-                                                                    error:error];
+#if G3_PLAY_ASPECT
+    G3PresentSlot *slot=direct && plan && g3RenderSwitch("G3_REUSE_PRESENT",false) ? g3TakePresentSlot(_device,source) : nil;
+#else
+    id slot=nil;
+#endif
+    id<MTLResidencySet> resources=nil;
+#if G3_PLAY_ASPECT
+    resources=slot ? slot->resident : nil;
+#endif
+    if (!slot) resources = [_device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:error];
     if (!resources) return NO;
     id<MTLBuffer> uv=nil;
     id<MTL4ArgumentTable> table=nil;
@@ -4557,11 +4612,18 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
         [resources addAllocation:uv];
         if (sampled!=source) [resources addAllocation:sampled];
     }
-    [resources addAllocation:source];
-    if (!drawable) [resources addAllocation:target];
-    [resources commit];
-    id<MTL4CommandAllocator> allocator = [_device newCommandAllocator];
-    id<MTL4CommandBuffer> commands = [_device newCommandBuffer];
+    id<MTL4CommandAllocator> allocator=nil;
+    id<MTL4CommandBuffer> commands=nil;
+#if G3_PLAY_ASPECT
+    if (slot) { allocator=slot->allocator; commands=slot->commands; }
+#endif
+    if (!slot) {
+        [resources addAllocation:source];
+        if (!drawable) [resources addAllocation:target];
+        [resources commit];
+        allocator = [_device newCommandAllocator];
+        commands = [_device newCommandBuffer];
+    }
     if (!allocator || !commands || (drawable && !drawable.layer.residencySet)) return NO;
     [commands beginCommandBufferWithAllocator:allocator];
     [commands useResidencySet:resources];
@@ -4622,6 +4684,9 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
 #endif
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         (void)inFlight;
+#if G3_PLAY_ASPECT
+        if (slot) g3ReturnPresentSlot(slot);
+#endif
         if (retire) retire(); // even if a scene transition suppresses the app completion below
 #if G3_NX_AGGREGATES
         if (gamePresent && !feedback.error && feedback.GPUStartTime>0)

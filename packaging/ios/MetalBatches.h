@@ -57,8 +57,19 @@ static void *realloc_or_die(void *p,size_t n,const char *tag) {
     // Entries borrow their identity from the retained pending operations.
     // A collision only causes another add, never a missing allocation.
     const void *pendingAdds[256];
+    unsigned kept; // retirements since the real set was last emptied
 }
 @end
+// Successive flights bind nearly the same textures. Emptying and refilling the
+// real set costs a kernel update per flight. Keep its contents for a few
+// retirements: extra resident allocations are harmless, and a released one
+// leaves within G3KeptFlights reuses. Only new allocations need a commit.
+enum { G3KeptFlights=32, G3KeptAllocations=1024 };
+static bool g3KeepResidency(void) {
+    static int keep=-1;
+    if (keep<0) keep=g3RenderSwitch("G3_KEEP_RESIDENCY",false);
+    return keep;
+}
 static void g3SetPut(G3QueuedSet *s,id<MTLAllocation> obj,int adding);
 #define g_res_q s->ops
 #define g_res_qn s->used
@@ -96,6 +107,11 @@ static inline unsigned g3AllocationSlot(id<MTLAllocation> r) {
 - (void)removeAllAllocations {
     [self discardPending];
     os_unfair_lock_lock(&g_res_commit_mu);
+    if (g3KeepResidency() && ++kept<G3KeptFlights && real.allocationCount<G3KeptAllocations) {
+        os_unfair_lock_unlock(&g_res_commit_mu);
+        return;
+    }
+    kept=0;
     [real removeAllAllocations];
     [real commit];
     os_unfair_lock_unlock(&g_res_commit_mu);

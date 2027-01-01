@@ -175,8 +175,8 @@ static void g3RecordClose(id proxy,MTL4CommitOptions *options,int mode,id<MTLRes
         if (g3RecStats) g3CommandEncoded(options);
         if (adds) {
             if (g3DirtyFlight && g3DirtyFlight!=flight->real) MDIE("merged different Metal flights");
-            g3DirtyFlight=flight->real;
             NSUInteger count=adds.length/sizeof(id);
+            const __unsafe_unretained id<MTLAllocation> *list=(const __unsafe_unretained id<MTLAllocation> *)adds.bytes;
 #if defined(G3_HOST_EOP_PROBE)
             if (fixedFrame) {
                 const __unsafe_unretained id *items=(const __unsafe_unretained id *)adds.bytes;
@@ -184,7 +184,16 @@ static void g3RecordClose(id proxy,MTL4CommitOptions *options,int mode,id<MTLRes
             }
 #endif
             os_unfair_lock_lock(&g_res_commit_mu);
-            [g3DirtyFlight addAllocations:(const __unsafe_unretained id<MTLAllocation> *)adds.bytes count:count];
+            if (g3KeepResidency()) {
+                NSUInteger fresh=0;
+                for (NSUInteger i=0;i<count;++i) {
+                    if ([flight->real containsAllocation:list[i]]) continue;
+                    [flight->real addAllocation:list[i]];
+                    ++fresh;
+                }
+                count=fresh;
+            } else [flight->real addAllocations:list count:count];
+            if (count) g3DirtyFlight=flight->real;
             if (g3RecStats) g3ResAdds+=count;
             os_unfair_lock_unlock(&g_res_commit_mu);
         }

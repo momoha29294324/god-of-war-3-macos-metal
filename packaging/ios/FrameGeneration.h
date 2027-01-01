@@ -109,6 +109,10 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     G3FGJob *_before;
     G3FGSlot *_slots[G3FGSlots];
     NSMutableArray<G3FGJob *> *_jobs;
+    // The pairs cycle through a few textures: one set for the session, or a
+    // fresh one when it has seen too many. Jobs retain the set they use.
+    id<MTLResidencySet> _kept;
+    NSMutableSet *_keptItems;
     CAMetalDisplayLink *_metal;
     CADisplayLink *_clock;
     _Atomic bool _stopped, _updatePending;
@@ -354,24 +358,35 @@ typedef BOOL (^G3FGSubmit)(id<MTLTexture>,id<MTLTexture>,id<CAMetalDrawable>,G3F
     id<MTLTexture> last=(before ?: job)->original;
     job->before=before;
     NSError *error=nil;
-    id<MTLResidencySet> set=[layer.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
-    if (!set) return -1;
     NSArray<id<MTLTexture>> *textures=@[job->original,last,motion,depth,_pinMotion,_pinDepth];
-    for (unsigned i=0;i<6;++i) {
-        [_pinArgs setTexture:textures[i].gpuResourceID atIndex:i];
-        [set addAllocation:textures[i]];
-    }
-    [set addAllocation:job->slot->generated];
+    for (unsigned i=0;i<6;++i) [_pinArgs setTexture:textures[i].gpuResourceID atIndex:i];
+    NSMutableArray<id<MTLAllocation>> *inputs=[NSMutableArray arrayWithArray:textures];
+    [inputs addObject:job->slot->generated];
     G3TemporalSource *sceneBefore=before ? before->scene : nil;
     id<MTLTexture> depthBefore=sceneBefore ? sceneBefore->motionDepth : nil;
     if (middle) {
         // A first picture, or one after a picture without motion, has no pair.
         if (depthBefore.width!=depth.width || depthBefore.height!=depth.height) reset=YES;
-        else [set addAllocation:depthBefore];
-        [set addAllocation:_marks];
-        for (unsigned i=0;i<G3FGSlots;++i) [set addAllocation:_range[i]];
+        else [inputs addObject:depthBefore];
+        [inputs addObject:_marks];
+        for (unsigned i=0;i<G3FGSlots;++i) [inputs addObject:_range[i]];
     }
-    [set commit];
+    const BOOL keep=g3RenderSwitch("G3_REUSE_PRESENT",false);
+    id<MTLResidencySet> set=keep && _keptItems.count<64 ? _kept : nil;
+    BOOL fresh=!set;
+    if (!set) {
+        set=[layer.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+        if (!set) return -1;
+        _kept=keep ? set : nil;
+        _keptItems=keep ? [NSMutableSet set] : nil;
+    }
+    for (id<MTLAllocation> item in inputs) {
+        if ([_keptItems containsObject:item]) continue;
+        [_keptItems addObject:item];
+        [set addAllocation:item];
+        fresh=YES;
+    }
+    if (fresh) [set commit];
     job->resident=set;
     [cb useResidencySet:set];
     id<MTL4ComputeCommandEncoder> enc=[cb computeCommandEncoder];
