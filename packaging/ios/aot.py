@@ -155,6 +155,15 @@ def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_option
              "-fno-strict-aliasing", "-ffp-contract=off", "-fvisibility=hidden",
              "-I" + str(include / "src"), "-I" + str(include / "decoder")]
     experiments = aot_options(play)
+    # The guard cookie only protects the translation's own register arrays, at
+    # a load, store and compare per guest call. G3_AOT_STACK_GUARD=1 restores it.
+    if play_options and os.getenv("G3_AOT_STACK_GUARD", "0") != "1":
+        flags.append("-fno-stack-protector")
+    cpu = os.getenv("G3_AOT_MCPU")  # local builds for one known Mac
+    if cpu:
+        if sdk != "macosx":
+            raise ValueError("G3_AOT_MCPU is for Mac builds")
+        flags.append("-mcpu=" + cpu)
     profile = os.getenv("G3_AOT_PROFILE")
     if train_aot and (sdk != "macosx" or profile is not None):
         raise ValueError("Train AOT only in Mac replay with G3_AOT_PROFILE unset")
