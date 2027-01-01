@@ -10,6 +10,7 @@
 #import "PlayOutput.h"
 #import "PlayCheats.h"
 #import "TextureTraceUI.h"
+#include "../src/thread_qos.h"
 static NSURL *traceReport;
 NSURL *g3TraceReportURL(void) { return traceReport; }
 #import "PlaySceneSettings.h"
@@ -1093,7 +1094,7 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     }];
     guest.name=@"GNM guest entry";
     guest.stackSize=16u<<20;
-    guest.qualityOfService=NSQualityOfServiceUserInitiated;
+    guest.qualityOfService=(NSQualityOfService)g3_thread_qos("GNM guest entry",QOS_CLASS_USER_INITIATED);
     [guest start];
     [app run];
     return exitCode;

@@ -84,7 +84,13 @@ _Static_assert(G3PublishCalls<=REC_BLK,"published chunk must fit the recorder bl
 static _Atomic unsigned g3LargestChunk;
 unsigned g3TestLargestChunk(void) { return atomic_load(&g3LargestChunk); }
 #endif
+#include "../../src/thread_qos.h"
+static int g3EncoderQos(qos_class_t wanted,int relative) {
+    return pthread_set_qos_class_self_np(g3_thread_qos("dm-encode",wanted),relative);
+}
+#define pthread_set_qos_class_self_np g3EncoderQos
 #include "third_party/nxnative/dm/gfx/nvn/rec_worker.inc"
+#undef pthread_set_qos_class_self_np
 #ifdef G3_RECORD_TEST
         if ((unsigned)b->n>atomic_load(&g3LargestChunk)) atomic_store(&g3LargestChunk,b->n);
 #endif

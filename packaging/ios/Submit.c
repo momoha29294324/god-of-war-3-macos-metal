@@ -84,6 +84,7 @@ extern bool g3AirNativeVertPlusWorldAuthorized(void);
 #include <time.h>
 
 #include "PM4Worker.h"
+#include "../../src/thread_qos.h"
 #include "third_party/ps4-native-mac/submit_qos.inc"
 #if TARGET_OS_IOS && defined(G3_IOS_FIRST_BATTLE)
 #include <mach/mach.h>
@@ -1246,6 +1247,7 @@ void g3PhaseRendered(void) {
 #endif
 
 static bool elevatedSubmitQoS;
+static bool submitterQos; // chosen with G3_THREAD_QOS: leave it alone
 
 static void make_ring(void) {
     trace=getenv("G3_GNM_TRACE")!=NULL;
@@ -1267,8 +1269,9 @@ static void make_ring(void) {
     profile=g3RenderFlag("G3_METAL_STATS");
     dispatch_queue_attr_t attr=DISPATCH_QUEUE_SERIAL;
     elevatedSubmitQoS=g3RenderFlag("PS4_GNM_CP_QOS");
+    submitterQos=g3_thread_qos("GNM guest entry",QOS_CLASS_UNSPECIFIED)!=QOS_CLASS_UNSPECIFIED;
     if (elevatedSubmitQoS)
-        attr=dispatch_queue_attr_make_with_qos_class(attr,QOS_CLASS_USER_INTERACTIVE,0);
+        attr=dispatch_queue_attr_make_with_qos_class(attr,g3_thread_qos("gnm",QOS_CLASS_USER_INTERACTIVE),0);
 #if TARGET_OS_IOS && defined(G3_IOS_FIRST_BATTLE)
     atomic_store(&g3PhaseEnabled,g3_mobile_env_flag("G3_METAL_PHASE_STATS") &&
         !g3_mobile_env_flag("G3_GNM_QOS_USER_INITIATED"));
@@ -1465,7 +1468,7 @@ int32_t g3_submit(uint32_t count,const uint32_t **buffers,const uint32_t *sizes,
 #if G3_PLAY_ASPECT
     const double entered=profile ? g3ProducerNow() : 0;
 #endif
-    if (elevatedSubmitQoS) gnm_raise_submit_thread_qos();
+    if (elevatedSubmitQoS && !submitterQos) gnm_raise_submit_thread_qos();
     if (atomic_exchange(&boundary,0)) {
         if (dedicatedPM4) g3PM4Post(NULL,NULL,drained);
         else dispatch_sync_f(ring,NULL,drained);

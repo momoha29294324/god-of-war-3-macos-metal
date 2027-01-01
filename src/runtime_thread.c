@@ -20,6 +20,7 @@
 #elif TARGET_OS_OSX && defined(GOW3_IOS_PLAY) && defined(__aarch64__)
 #include <sys/sysctl.h>
 #include "mac_play_worker.h"
+#include "thread_qos.h"
 #endif
 #endif
 #include <setjmp.h>
@@ -321,6 +322,10 @@ static void *host_start(void *p) {
 #endif
     attach(t);
     set_host_name(t->name);
+#if defined(GOW3_IOS_PLAY) && defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+    const qos_class_t chosen=g3_thread_qos(t->name,QOS_CLASS_UNSPECIFIED);
+    if (chosen!=QOS_CLASS_UNSPECIFIED) pthread_set_qos_class_self_np(chosen,0);
+#endif
     if (!exit_setjmp(t)) {
 #ifdef GOW3_ARM64
         uint64_t argument=(uintptr_t)t->argument;
