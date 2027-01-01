@@ -124,7 +124,7 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
 }
 - (void)chooseCheats {
     NSAlert *alert=[NSAlert new];
-    alert.messageText=@"金手指";
+    alert.messageText=@"Triches";
     alert.informativeText=g3CheatNotice;
     NSView *options=[[NSView alloc] initWithFrame:NSMakeRect(0,0,260,G3CheatCount*26)];
     for (unsigned i=0;i<G3CheatCount;++i) {
@@ -135,8 +135,8 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
         [options addSubview:toggle];
     }
     alert.accessoryView=options;
-    [alert addButtonWithTitle:@"完成"];
-    [alert addButtonWithTitle:@"全部关闭"];
+    [alert addButtonWithTitle:@"OK"];
+    [alert addButtonWithTitle:@"Tout désactiver"];
     [self releaseKeys];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse choice) {
         if (choice==NSAlertSecondButtonReturn) g3DisableCheats();
@@ -144,8 +144,8 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
 }
 - (void)chooseOutput {
     NSAlert *alert=[NSAlert new];
-    alert.messageText=@"画面输出";
-    alert.informativeText=@"设置在本次游戏中生效。MetalFX 仅在放大时生效。";
+    alert.messageText=@"Affichage";
+    alert.informativeText=@"Réglages valables pour cette partie. MetalFX agit seulement quand l'image est agrandie.";
     CGFloat extra=34*G3ColorCount;
     NSView *options=[[NSView alloc] initWithFrame:NSMakeRect(0,0,260,60+extra)];
     NSPopUpButton *sizes=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,34+extra,260,26) pullsDown:NO];
@@ -176,8 +176,8 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
         [colors addObject:menu];
     }
     alert.accessoryView=options;
-    [alert addButtonWithTitle:@"应用"];
-    [alert addButtonWithTitle:@"取消"];
+    [alert addButtonWithTitle:@"Appliquer"];
+    [alert addButtonWithTitle:@"Annuler"];
     [self releaseKeys];
     [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse choice) {
         if (choice!=NSAlertFirstButtonReturn) return;
@@ -214,18 +214,24 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
 }
 - (void)releaseKeys { memset(_keys,0,sizeof(_keys)); [self sendKeys]; }
 - (void)keyDown:(NSEvent *)event {
+    if (!benchmark && (event.modifierFlags & NSEventModifierFlagCommand) && !event.isARepeat) {
+        // No menu bar: the usual shortcuts live here, by character (AZERTY).
+        NSString *key=event.charactersIgnoringModifiers.lowercaseString;
+        if ([key isEqualToString:@"q"]) { [self releaseKeys]; [self.window performClose:nil]; return; }
+        if ([key isEqualToString:@"f"]) { [self releaseKeys]; [self.window toggleFullScreen:nil]; return; }
+    }
     if ([self.fpsHUD consumeKeyDown:event]) return;
 #if G3_PLAY_ASPECT
     if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode==kVK_ANSI_T) {
         if (event.isARepeat) return;
         G3TraceState state=g3TraceState();
         NSAlert *alert=[NSAlert new];
-        alert.messageText=[@"纹理溯源 · " stringByAppendingString:g3TraceLabel(state)];
+        alert.messageText=[@"Suivi des textures · " stringByAppendingString:g3TraceLabel(state)];
         alert.informativeText=[NSString stringWithFormat:@"%@\n%@",g3TraceHelp,traceReport.path];
         BOOL busy=state==G3TraceRequested || state==G3TraceCapturing;
-        if (!busy) [alert addButtonWithTitle:@"抓取下一帧"];
-        [alert addButtonWithTitle:@"返回"];
-        if (!busy) [alert addButtonWithTitle:state==G3TraceRecording ? @"停止记录" : @"开始记录"];
+        if (!busy) [alert addButtonWithTitle:@"Capturer l'image suivante"];
+        [alert addButtonWithTitle:@"Retour"];
+        if (!busy) [alert addButtonWithTitle:state==G3TraceRecording ? @"Arrêter" : @"Enregistrer"];
         NSModalResponse choice=[alert runModal];
         if (!busy && choice==NSAlertFirstButtonReturn) {
             g3TraceCaptureNow();
@@ -247,8 +253,8 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
         if (event.isARepeat) return;
         G3Screen *screen=readbackScreen;
         NSAlert *alert=[NSAlert new];
-        alert.messageText=@"渲染分辨率";
-        alert.informativeText=@"开启动态分辨率时，所选档位为渲染上限。";
+        alert.messageText=@"Résolution du jeu";
+        alert.informativeText=@"Avec la résolution dynamique, ce choix est le maximum.";
         NSView *options=[[NSView alloc] initWithFrame:NSMakeRect(0,0,260,60)];
         NSPopUpButton *sizes=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,34,260,26) pullsDown:NO];
         for (NSNumber *value in g3ScenePresets()) {
@@ -256,14 +262,14 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
             sizes.lastItem.tag=value.integerValue;
         }
         [sizes selectItemWithTag:hostScene.preset];
-        NSButton *dynamic=[NSButton checkboxWithTitle:@"动态分辨率" target:nil action:NULL];
+        NSButton *dynamic=[NSButton checkboxWithTitle:@"Résolution dynamique" target:nil action:NULL];
         dynamic.state=hostScene.adaptive ? NSControlStateValueOn : NSControlStateValueOff;
         [dynamic sizeToFit];
         [options addSubview:sizes];
         [options addSubview:dynamic];
         alert.accessoryView=options;
-        [alert addButtonWithTitle:@"应用"];
-        [alert addButtonWithTitle:@"取消"];
+        [alert addButtonWithTitle:@"Appliquer"];
+        [alert addButtonWithTitle:@"Annuler"];
         [self releaseKeys];
         [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse choice) {
             if (choice!=NSAlertFirstButtonReturn) return;
@@ -313,6 +319,7 @@ static BOOL parseHostScene(const char *text,G3HostScene *choice) {
     gow3_ios_post_stop("Mac window closed");
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender { (void)sender; [self requestStop]; return NO; }
+- (void)windowDidEnterFullScreen:(NSNotification *)notification { (void)notification; [NSCursor setHiddenUntilMouseMoves:YES]; }
 - (void)windowDidResignKey:(NSNotification *)notification { (void)notification; [_view releaseKeys]; }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender; [self requestStop]; return NSTerminateCancel;
@@ -573,7 +580,7 @@ void g3_host_presented(double when) {
         shown=0;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!atomic_load(&windowClosed))
-                interactiveWindow.title=[NSString stringWithFormat:@"God of War III · Metal 4    绘制 %.1f FPS    显示 %.1f FPS",
+                interactiveWindow.title=[NSString stringWithFormat:@"God of War III · Metal 4    jeu %.0f images/s    écran %.0f images/s",
                                          drawRate,displayRate];
         });
     }
@@ -989,10 +996,10 @@ static void waitForPipelines(G3Screen *screen,G3HostWindow *host) {
                 [bar stopAnimation:nil];
                 bar.maxValue=total;
                 bar.doubleValue=done;
-                host.window.title=[NSString stringWithFormat:@"正在准备管线  %lu / %lu",
+                host.window.title=[NSString stringWithFormat:@"Préparation des effets  %lu / %lu",
                     (unsigned long)done,(unsigned long)total];
             } else {
-                host.window.title=@"正在检查管线归档";
+                host.window.title=@"Vérification des effets";
                 [bar startAnimation:nil];
             }
         });
@@ -1116,6 +1123,8 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
     else [host.window makeKeyAndOrderFront:nil];
     [host.window makeFirstResponder:host.view];
     if (!benchmark) [app activate];
+    const char *full=getenv("G3_FULLSCREEN");
+    if (!benchmark && full && !strcmp(full,"1")) [host.window toggleFullScreen:nil];
     // AppKit can still bring a program started from a shell to the front.
     if (corner && previous && ![previous isEqual:NSRunningApplication.currentApplication]) {
         __block id token=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
@@ -1158,10 +1167,10 @@ static int runWindow(G3Screen *screen,NSDictionary *pins,const char **argv) {
                 [host.view releaseKeys];
                 if (!ok && !benchmark && !atomic_load(&windowClosed)) {
                     NSAlert *alert=[NSAlert new];
-                    alert.messageText=@"游戏已停止";
+                    alert.messageText=@"Le jeu s'est arrêté";
                     const char *reason=report.error[0] ? report.error : report.missing;
                     alert.informativeText=[NSString stringWithUTF8String:reason] ?: @"Metal 4";
-                    [alert addButtonWithTitle:@"关闭"];
+                    [alert addButtonWithTitle:@"Fermer"];
                     [alert runModal];
                 }
                 [host.window orderOut:nil];
