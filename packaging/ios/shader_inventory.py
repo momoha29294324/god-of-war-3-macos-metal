@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Inventory original CUSA01740 resources without opening any compilation input."""
+"""Inventory original game resources without opening any compilation input."""
 import argparse
 from collections import Counter
 import hashlib
@@ -19,7 +19,7 @@ from prepare import parse_self, sfo
 from shader_techniques import techniques
 
 SCHEMA = "g3-resource-inventory-v3"
-TITLE = "CUSA01740"
+TITLES = ("CUSA01740", "CUSA01623")
 STAGES = {0: "fragment", 1: "vertex", 4: "compute"}
 BLOCK = 8 << 20
 # Without the final 28 bytes we cannot tell a malformed footer from a split one.
@@ -327,8 +327,8 @@ def main():
     data = inventory(folders(args.game) if args.game else image_entries(args.rom, args.touchnx))
     data["source"] = "dump" if args.game else "romfs"
     summary = summarize(data)
-    if data["title"] != TITLE or not data["version"] or not data["programs"]:
-        raise ValueError(f"Invalid or empty {TITLE} input: {summary}")
+    if data["title"] not in TITLES or not data["version"] or not data["programs"]:
+        raise ValueError(f"Invalid, unsupported or empty input: {summary}")
     data["sha256"] = canonical(data)
     with args.output.open("w") as out:
         json.dump(data, out, sort_keys=True, separators=(",", ":"))

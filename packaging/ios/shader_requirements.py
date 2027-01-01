@@ -93,7 +93,7 @@ def obligations(program, declarations, table):
 def load(path, schema):
     document = json.loads(path.read_bytes())
     fingerprint = document.pop("sha256")
-    if (document.get("schema") != schema or document.get("title") != inventory.TITLE or
+    if (document.get("schema") != schema or document.get("title") not in inventory.TITLES or
             not document.get("version") or not document["programs"] or not document["files"] or
             inventory.canonical(document) != fingerprint):
         raise ValueError(f"Stale or incomplete {schema} file")

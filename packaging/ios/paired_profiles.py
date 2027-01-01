@@ -43,8 +43,9 @@ def game_versions():
     from aot import SUPPORTED
     return (GameVersion("CUSA01740", "01.00", SUPPORTED["regional_executables"]["CUSA01740"],
                         MANIFEST, 0x3cc880),
-            # Adresse des semantiques inconnue ici : seul le catalogue WAD hors ligne s'en sert.
-            GameVersion("CUSA01623", "01.00", SUPPORTED["files"]["eboot.bin"], MANIFEST_01623, 0))
+            # Same data address. The table is the only match of its layout in the
+            # executable and the only one the guest code refers to there.
+            GameVersion("CUSA01623", "01.00", SUPPORTED["files"]["eboot.bin"], MANIFEST_01623, 0x3cc880))
 
 
 def version_for_manifest(manifest):
