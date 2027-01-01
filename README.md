@@ -21,6 +21,9 @@ That project targets CUSA01740, and also runs on iPhone and iPad: go there for t
   in our first scripted comparison (10.9 and 11.2 W, against 14.6 W).
 - **Far fewer first-run freezes**: 614 pipelines for this version are ready at startup. With an empty cache, frames over 40 ms went from
   65 to 10 (one run each).
+- **The effects of the whole game can be prepared ahead** (`packaging/ios/campaign_bank.py`): 14,351 pipelines, made from your own game files.
+  On a save that loads a new area, the worst frame went from 2.7 s to none over 40 ms (one run each). Checked against a session it had never
+  seen, it had predicted 319 of 326 effects exactly. The step-by-step guide is not written yet: the build below works without it.
 - **Rendering fixes**: solid foliage, bloom at high resolution.
 - **Less waste**: two full-screen copies removed per pair of frames, Metal resources reused from one frame to the next, lighter memory
   barriers in the translated code.
@@ -33,7 +36,7 @@ That project targets CUSA01740, and also runs on iPhone and iPad: go there for t
 - **It runs hot.** 46 to 50 W for the whole Mac and about 100 °C on the chip in a busy fight. This is what we are working on.
 - Generated frames can show small dots along a blade, faded particles, and doubled tutorial text when the camera moves.
 - A short freeze (0.1 to 0.7 s) can still happen the first time an effect appears, mostly in cutscenes and new areas. It is gone the next
-  time. Preparing the effects of the whole game ahead is in progress.
+  time. With the campaign bank above, about 2% of the effects should still do this.
 - The window's own dialogs are in French for now.
 - Not tested: most of the game, loading a save after a restart, other Macs, other versions of the game.
 
@@ -97,6 +100,7 @@ crash report if there is one. Settings are in `tools/mac-cusa01623/settings.sh`;
 - [xPXavierx/gow3-macos-arm64](https://github.com/xPXavierx/gow3-macos-arm64): the macOS ARM64 port.
 - [FelipePrado0/gow3_pc](https://github.com/FelipePrado0/gow3_pc), [bbport](https://github.com/deadinside28/bloodborne_pc),
   [bloodborne-native](https://github.com/bloodborne-native) and [shadPS4](https://github.com/shadps4-emu/shadPS4): port, recompiler and runtime.
+- [FelipePrado0/SpartanPort](https://github.com/FelipePrado0/SpartanPort): the campaign capture (`CUSA01623.spm`) that names the effects to prepare.
 - [GOW3rehooked](https://github.com/cuesta4/GOW3rehooked), [OlympusPort](https://github.com/KaueSantosOFC/OlympusPort) and
   [Daedalus](https://github.com/erickmendes22/gow3_android_daedalus_fork): shader tools and game-specific work.
 - [nxnative](https://github.com/seedds/nxnative) and [ps4-native-mac](https://github.com/manjarqo/ps4-native-mac): Metal command recording,
