@@ -8,6 +8,7 @@
 #include "SceneSize.h"
 #if G3_PLAY_ASPECT
 #import "PlayOutput.h"
+#import "QueueOrder.h"
 #import "PlayCheats.h"
 #import "TextureTraceUI.h"
 #include "../src/thread_qos.h"
@@ -430,6 +431,45 @@ static id<MTLTexture> pictureOutput(id<MTLTexture> source) {
 }
 #endif
 #if G3_PLAY_ASPECT
+// Compare a direct drawable with the private MetalFX output from the
+// very same input. A comparison runs once per request, outside timing.
+void g3_host_check_scale(id<MTL4CommandBuffer> cb,MTL4CommitOptions *options,
+                         id<MTL4FXSpatialScaler> fx,id<MTLTexture> output,BOOL generated) {
+    static int enabled=-1;
+    if (enabled<0) enabled=benchmark && g3RenderFlag("G3_VERIFY_SCALE");
+    if (!enabled || unlink(generated ? "check-mid" : "check-real")) return;
+    id<MTLTexture> reference=fx.outputTexture;
+    const NSUInteger w=output.width,h=output.height,row=(w*4+255)&~255UL;
+    id<MTLBuffer> data=[output.device newBufferWithLength:row*h*2 options:MTLResourceStorageModeShared];
+    id<MTLResidencySet> set=[output.device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    if (!reference || !data || !set) return;
+    [set addAllocation:reference]; [set addAllocation:data]; [set commit];
+    [cb useResidencySet:set];
+    [fx encodeToCommandBuffer:cb];
+    id<MTL4ComputeCommandEncoder> copy=[cb computeCommandEncoder];
+    orderedCompute(copy);
+    for (unsigned i=0;i<2;++i)
+        [copy copyFromTexture:i ? reference : output sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+            sourceSize:MTLSizeMake(w,h,1) toBuffer:data destinationOffset:i*h*row destinationBytesPerRow:row
+            destinationBytesPerImage:h*row];
+    [copy barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    [copy endEncoding];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        (void)set;
+        if (feedback.error) return;
+        const uint32_t *pixels=data.contents;
+        NSUInteger errors=0;
+        for (NSUInteger y=0;y<h;++y) for (NSUInteger x=0;x<w;++x) {
+            NSUInteger index=y*row/4+x;
+            errors+=((pixels[index]^pixels[index+h*row/4])&0xffffff)!=0;
+        }
+        printf("MetalFX output %s %lux%lu: %lu RGB mismatches of %lu pixels\n",generated ? "mid" : "real",
+            (unsigned long)w,(unsigned long)h,(unsigned long)errors,(unsigned long)(w*h));
+        NSString *name=generated ? @"display-mid.bgra" : @"display-real.bgra";
+        if (row==w*4) [[NSData dataWithBytes:pixels length:h*row] writeToFile:name atomically:YES];
+    }];
+}
+
 static BOOL savePicture(id<MTLTexture> image,NSString *path) {
     NSUInteger w=image.width,h=image.height;
     NSMutableData *pixels=[NSMutableData dataWithLength:w*h*4];

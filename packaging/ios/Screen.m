@@ -4598,9 +4598,16 @@ static int airWideDrawOnly(void *context,unsigned slot,const G3Draw *draw) {
 #endif
         [encoder endEncoding];
     }
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+#if TARGET_OS_OSX && G3_PLAY_ASPECT
+    // Host-only, opt-in readback before the drawable is released to the compositor.
+    extern void g3_host_check_scale(id<MTL4CommandBuffer>,MTL4CommitOptions *,
+        id<MTL4FXSpatialScaler>,id<MTLTexture>,BOOL) __attribute__((weak_import));
+    if (direct && plan && g3_host_check_scale)
+        g3_host_check_scale(commands,options,fx,target,sourcePicture==0);
+#endif
     [commands endCommandBuffer];
 
-    MTL4CommitOptions *options = [MTL4CommitOptions new];
     NSArray *inFlight = direct ? @[allocator, commands, resources, source, target] :
         @[allocator, commands, table, resources, uv, source, target, _pipeline];
 #if G3_PLAY_ASPECT
