@@ -46,6 +46,24 @@ def static_dispatch(cpu, out):
     if code.count(boundary) != 1:
         raise ValueError("Missing import boundary")
     code = code.replace(boundary, boundary + "\n    extern void gow3_ios_checkpoint(void);\n    gow3_ios_checkpoint();")
+    # Play only. Both are off unless requested at launch.
+    install = """        add(image_base + functions[i].offset, functions[i].fn);
+        if (functions[i].direct && !no_direct()) *functions[i].direct = functions[i].fn;
+"""
+    if code.count(install) != 1:
+        raise ValueError("Unexpected upstream function table")
+    code = code.replace(install, """        const RcFn guest = g3_guest_wait(functions[i].offset, functions[i].size, functions[i].hash, functions[i].fn);
+        add(image_base + functions[i].offset, guest);
+        if (functions[i].direct && !no_direct()) *functions[i].direct = guest;
+""")
+    guest = "    if (!bbcpu_is_guest_code(target)) return 0;\n"
+    if code.count(guest) != 1:
+        raise ValueError("Unexpected upstream import call")
+    code = code.replace(guest, "    if (!bbcpu_is_guest_code(target)) return g3_host_call(cpu, target);\n")
+    declaration = "/* An import stub (jmp [rip+slot])"
+    if code.count(declaration) != 1:
+        raise ValueError("Missing import call comment")
+    code = code.replace(declaration, '#include "GuestCalls.h"\n' + declaration)
     path = out / "static_dispatch.c"
     if not path.exists() or path.read_text() != code:
         path.write_text(code)
@@ -86,7 +104,7 @@ def runtime(resources, work, sdk, touchnx, jobs=3, *, playback=None, internal_pr
     zycore = zydis / "dependencies/zycore"
     comp = compiler(sdk)
     atrac = atrac_root()
-    includes = [REPO, REPO / "src", atrac.parents[1], cpu, cpu.parent, zydis / "include", zydis / "src",
+    includes = [REPO, REPO / "src", HERE, atrac.parents[1], cpu, cpu.parent, zydis / "include", zydis / "src",
                 zycore / "include", touchnx / "core/resources"]
     flags = ["-DGOW3_ARM64=1", "-DGOW3_IOS=1", "-DGOW3_AOT_ONLY=1",
              "-DZYDIS_STATIC_BUILD", "-DZYCORE_STATIC_BUILD",
