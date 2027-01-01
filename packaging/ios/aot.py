@@ -131,12 +131,16 @@ def build_objects(profile, resources, work, sdk, jobs, *, play=False, internal_p
         verify_profile(profile)
         src = adaptive_sources((profile/"boot-linked.bin").read_bytes(), aspect_base,
                                (resources/"Recompiler/bin/gow3-aot-recomp").resolve(), work)
+        from isa_rewrite import read_boot_linked
+        spans, _ = read_boot_linked((profile/"boot-linked.bin").read_bytes())
+        # Leading segment without the write flag. Zero keeps every load ordered.
+        read_only = next((at + n for at, n, flags in spans if at == 0 and not flags & 2), 0)
         return compile_units(src, resources, work, sdk, jobs, play, play_options=play,
-                             mac_clock=play, train_aot=train_aot)
+                             mac_clock=play, train_aot=train_aot, read_only=read_only)
     return compile_units(profile/"aot",resources,work,sdk,jobs,play,train_aot=train_aot)
 
 
-def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_options=False,train_aot=False):
+def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_options=False,train_aot=False,read_only=0):
     sources = sorted(src.glob("recomp*.c"))
     if len(sources) < 2 or sources[0].name != "recomp.c":
         raise ValueError("Missing local guest C sources in " + str(src))
@@ -201,6 +205,11 @@ def compile_units(src,resources,work,sdk,jobs,play,*,mac_clock=False,play_option
         clock.parent.mkdir(exist_ok=True)
         clock.write_text(mac_play_timing.bind_clock(unit.read_text()))
         sources = [clock if p == unit else p for p in sources]
+
+    # Last: the bindings above pin the original text.
+    if play_options and os.getenv("G3_AOT_VECTOR_FENCES", "0") != "1":
+        import guest_vector
+        sources = guest_vector.bind_sources(sources, destination / "vector", read_only)
 
     version = subprocess.check_output([flags[0], "--version"])
     policy = {"sdk": sdk, "target": SDKS[sdk], "level": level, "selection": selection,

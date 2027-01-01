@@ -39,7 +39,7 @@ __attribute__((visibility("hidden"))) void f_1e07a0(BbCpu *c) {
     pthread_once(&g3GradeOnce,g3GradeSetup);
     G3GradeKey key;
     key.w=(uint32_t)c->r[2]; key.h=(uint32_t)c->r[1]; key.start=(uint32_t)c->r[8]; key.count=(uint32_t)c->r[9];
-    // The palette is built, once, by the first real call.
+    // The first real call takes the guest's one-time guard. Let it happen.
     if (!g3GradeMode || !key.w || !key.h || !key.count || key.w>64 || key.h>64 || key.count>64 ||
         !(rc_ld(rc->image_base+0x15c2170ull,1)&1)) { g3GradeCompute(c); return; }
     const uint32_t bytes=((key.w+3)&~3u)*key.h*key.count*4;
